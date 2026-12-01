@@ -1,0 +1,51 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+*.egg
+.eggs/
+dist/
+build/
+.venv/
+venv/
+
+# Environment & local secrets
+.env
+.env.*
+!.env.example
+connections.yaml
+connections.yml
+connections.*.yaml
+connections.*.yml
+!config/connections.example.yaml
+
+# Logs & local Docker overrides
+*.log
+logs/
+docker-compose.override.yml
+
+# Testing & caches
+.pytest_cache/
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+.ruff_cache/
+.mypy_cache/
+.tox/
+.nox/
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+.vscode/
+.idea/
+
+# Local agent & internal docs
+.agents/
+AGENTS.md
+docs/

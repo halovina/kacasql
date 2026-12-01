@@ -1,0 +1,95 @@
+"""Structured, LLM-friendly exceptions and error sanitization for KacaSQL."""
+
+from __future__ import annotations
+
+import re
+from typing import Any
+
+# Patterns that may contain credentials or connection strings.
+_SENSITIVE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (
+        re.compile(r"(postgres(?:ql)?|mysql(?:\+\w+)?)://[^\s'\"`]+", re.IGNORECASE),
+        r"\1://***REDACTED***",
+    ),
+    (
+        re.compile(r"(password|passwd|pwd|secret|token)\s*=\s*[^\s;,'\"]+", re.IGNORECASE),
+        r"\1=***REDACTED***",
+    ),
+)
+
+
+def sanitize_message(message: str) -> str:
+    """Remove any accidental DSN or credential fragments from error messages."""
+    sanitized = message
+    for pattern, replacement in _SENSITIVE_PATTERNS:
+        sanitized = pattern.sub(replacement, sanitized)
+    return sanitized
+
+
+class KacaSQLError(Exception):
+    """Base exception for all KacaSQL errors with LLM-friendly hints."""
+
+    error_type: str = "kacasql_error"
+
+    def __init__(self, message: str, *, hint: str | None = None) -> None:
+        self.message = sanitize_message(message)
+        self.hint = sanitize_message(hint) if hint else None
+        super().__init__(self.message)
+
+    def to_dict(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "error": True,
+            "error_type": self.error_type,
+            "message": self.message,
+        }
+        if self.hint:
+            payload["hint"] = self.hint
+        return payload
+
+
+class ConfigError(KacaSQLError):
+    """Raised when configuration file or environment variables are invalid."""
+
+    error_type = "config_error"
+
+
+class ConnectionNotFoundError(KacaSQLError):
+    """Raised when the requested connection_id does not exist."""
+
+    error_type = "connection_not_found"
+
+
+class AmbiguousConnectionError(KacaSQLError):
+    """Raised when connection_id is omitted but multiple connections are configured."""
+
+    error_type = "ambiguous_connection"
+
+
+class SQLGuardError(KacaSQLError):
+    """Raised when a SQL statement violates strict read-only guardrails."""
+
+    error_type = "sql_guard_rejected"
+
+
+class QueryTimeoutError(KacaSQLError):
+    """Raised when a query exceeds the configured statement timeout."""
+
+    error_type = "query_timeout"
+
+
+class DatabaseExecutionError(KacaSQLError):
+    """Raised when the underlying database returns an error during execution."""
+
+    error_type = "database_error"
+
+
+def format_error_for_llm(exc: Exception) -> dict[str, Any]:
+    """Convert any exception into a safe, structured dict for MCP tool responses."""
+    if isinstance(exc, KacaSQLError):
+        return exc.to_dict()
+    return {
+        "error": True,
+        "error_type": "internal_error",
+        "message": sanitize_message(str(exc) or exc.__class__.__name__),
+        "hint": "Check server logs on stderr for details.",
+    }

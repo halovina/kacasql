@@ -1,0 +1,35 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: kacasql-test-pg
+    environment:
+      POSTGRES_USER: kacasql
+      POSTGRES_PASSWORD: kacasql_dev_password
+      POSTGRES_DB: ecommerce
+    ports:
+      - "5439:5432"
+    volumes:
+      - ./init-postgres.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U kacasql -d ecommerce"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+
+  mysql:
+    image: mysql:8.4
+    container_name: kacasql-test-mysql
+    environment:
+      MYSQL_ROOT_PASSWORD: kacasql_root_password
+      MYSQL_DATABASE: ecommerce
+      MYSQL_USER: kacasql
+      MYSQL_PASSWORD: kacasql_dev_password
+    ports:
+      - "3309:3306"
+    volumes:
+      - ./init-mysql.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -u kacasql -pkacasql_dev_password"]
+      interval: 3s
+      timeout: 5s
+      retries: 20

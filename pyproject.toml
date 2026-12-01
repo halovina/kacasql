@@ -1,0 +1,59 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "kacasql"
+version = "0.1.0"
+description = "Strict read-only, multi-connection MCP server for PostgreSQL and MySQL built for backend developers."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.11"
+authors = [
+    { name = "KacaSQL Contributors" },
+]
+keywords = ["mcp", "postgresql", "mysql", "database", "sql", "read-only", "ai"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Database",
+]
+dependencies = [
+    "aiomysql>=0.2.0",
+    "cryptography>=42.0.0",
+    "mcp>=2.0.0",
+    "psycopg[binary,pool]>=3.2.0",
+    "pydantic>=2.9.0",
+    "pyyaml>=6.0.2",
+    "sqlglot>=25.0.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/halovina/kacasql"
+Repository = "https://github.com/halovina/kacasql"
+Issues = "https://github.com/halovina/kacasql/issues"
+
+[project.scripts]
+kacasql = "kacasql.main:main"
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3.0",
+    "pytest-asyncio>=0.24.0",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/kacasql"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+markers = [
+    "integration: marks tests requiring running PostgreSQL/MySQL instances (deselect with '-m \"not integration\"')",
+]

@@ -1,0 +1,53 @@
+# KacaSQL Multi-Connection Configuration Example
+# Copy this file to `connections.yaml` (or point KACASQL_CONFIG to its path)
+# and export the referenced environment variables before starting `kacasql`.
+
+defaults:
+  query_timeout_sec: 15
+  default_max_rows: 50
+  hard_max_rows: 200
+  max_cell_chars: 1000
+  pool_min_size: 1
+  pool_max_size: 4
+  masked_columns:
+    - "*password*"
+    - "*secret*"
+    - "*token*"
+    - "api_key*"
+    - "credit_card*"
+    - "nik"
+
+connections:
+  local_pg:
+    engine: postgres
+    dsn_env: LOCAL_PG_DSN
+    environment: local
+    access_mode: read_only
+    description: "Local PostgreSQL database for backend development"
+
+  local_mysql:
+    engine: mysql
+    dsn_env: LOCAL_MYSQL_DSN
+    environment: local
+    access_mode: read_only
+    description: "Local MySQL 8 database for backend development"
+
+  staging_pg:
+    engine: postgres
+    dsn_env: STAGING_PG_DSN
+    environment: staging
+    access_mode: read_only
+    query_timeout_sec: 10
+    description: "Staging database for integration debugging"
+
+  prod_replica_pg:
+    engine: postgres
+    dsn_env: PROD_REPLICA_PG_DSN
+    environment: prod
+    access_mode: read_only
+    query_timeout_sec: 8
+    hard_max_rows: 100
+    masked_columns:
+      - "email"
+      - "phone*"
+    description: "Production read-replica (strict read-only & PII masked)"

@@ -2,7 +2,9 @@
 
 > **See through your database with AI — without ever breaking it**.Strict read-only, multi-connection Model Context Protocol (MCP) server for **PostgreSQL** and **MySQL**, purpose-built for backend developers.
 
-![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)<img src="https://github.com/halovina/kacasql/actions/workflows/ci.yml/badge.svg" alt="CI" width="80" />*Kaca* means **glass** in Indonesian: your AI coding assistant can clearly inspect schemas, relationships, indexes, sample data, and query execution plans—while a strict read-only barrier keeps your data untouchable.
+![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)<img src="https://github.com/halovina/kacasql/actions/workflows/ci.yml/badge.svg" alt="CI" width="80" />
+
+*Kaca* means **glass** in Indonesian: your AI coding assistant can clearly inspect schemas, relationships, indexes, sample data, and query execution plans—while a strict read-only barrier keeps your data untouchable.
 
 ---
 

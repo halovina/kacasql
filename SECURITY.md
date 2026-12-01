@@ -6,7 +6,7 @@ Security is a core design pillar of **KacaSQL**—especially strict read-only qu
 
 | Version | Supported |
 | :--- | :--- |
-| `0.1.x` (latest on `main`) | Yes |
+| `1.x` (latest on `main`) | Yes |
 
 ## Reporting a Vulnerability
 

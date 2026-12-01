@@ -45,65 +45,71 @@
 
 ## Quick Start
 
-### 1. Clone and install dependencies with `uv`
+### 1. Create a `connections.yaml` file
 
-```bash
-git clone https://github.com/halovina/kacasql.git
-cd kacasql
-uv sync
+You don't need to clone this repository to use KacaSQL—just install [`uv`](https://docs.astral.sh/uv/) and create a `connections.yaml` file (for example at `~/.config/kacasql/connections.yaml`, using [config/connections.example.yaml](./config/connections.example.yaml) as a template):
+
+```yaml
+connections:
+  local_pg:
+    engine: postgres
+    dsn_env: LOCAL_PG_DSN
+    environment: local
+    access_mode: read_only
+    description: "Local PostgreSQL database"
 ```
 
-### 2. Configure connections
+### 2. Connect KacaSQL to Your MCP Client (No Clone Required — via `uvx`)
 
-Copy the example config and export your DSN environment variable(s):
-
-```bash
-cp config/connections.example.yaml connections.yaml
-export LOCAL_PG_DSN="postgresql://readonly_user:password@localhost:5432/mydb"
-```
-
-### 3. Connect KacaSQL to Your MCP Client
-
-> **Tip (macOS / Linux GUI apps):** Desktop apps like Antigravity IDE and Claude Desktop often do not inherit `~/.local/bin` in `PATH`. Run `which uv` in your terminal and use the full path (for example `/Users/<you>/.local/bin/uv`) as `"command"` if `"uv"` cannot be found.
+> **Tip (macOS / Linux GUI apps):** Desktop apps like Antigravity IDE and Claude Desktop often do not inherit `~/.local/bin` in `PATH`. Run `which uvx` (or `which uv`) in your terminal and use the full path (for example `/Users/<your-user>/.local/bin/uvx`) as `"command"` if `uvx` cannot be found.
 
 #### Option A: Antigravity IDE
 
 1. Open (or create) your global Antigravity MCP config file:
    - **macOS / Linux**: `~/.gemini/config/mcp_config.json`
-2. Add the `kacasql` server under `"mcpServers"`:
+2. Add the `kacasql` server under `"mcpServers"` pointing directly to the `v1.0.0` GitHub release:
 
    ```json
    {
      "mcpServers": {
        "kacasql": {
-         "command": "/Users/<your-user>/.local/bin/uv",
-         "args": ["run", "--directory", "/absolute/path/to/kacasql", "kacasql"],
+         "command": "/Users/<your-user>/.local/bin/uvx",
+         "args": [
+           "--from",
+           "git+https://github.com/halovina/kacasql.git@v1.0.0",
+           "kacasql"
+         ],
          "env": {
-           "KACASQL_CONFIG": "/absolute/path/to/kacasql/connections.yaml",
+           "KACASQL_CONFIG": "/Users/<your-user>/.config/kacasql/connections.yaml",
            "LOCAL_PG_DSN": "postgresql://readonly_user:password@localhost:5432/mydb"
          }
        }
      }
    }
    ```
-3. Verify the connection in Antigravity IDE via **Additional Options (**`...`**) &gt; MCP Servers** — you should see `kacasql` connected with all 9 tools available.
+3. Verify the connection in Antigravity IDE via **Additional Options (`...`) > MCP Servers** — you should see `kacasql` connected with all 9 tools available.
 
 #### Option B: Claude Desktop
 
 1. Open (or create) your Claude Desktop config file:
    - **macOS**: `~/Library/Application Support/Claude/claude_desktop_config.json`
    - **Windows**: `%APPDATA%\Claude\claude_desktop_config.json`
-   - **Linux**: `~/.config/Claude/claude_desktop_config.json`*(In Claude Desktop, you can also open **Settings &gt; Developer &gt; Edit Config**.)*
-2. Add the `kacasql` server under `"mcpServers"`:
+   - **Linux**: `~/.config/Claude/claude_desktop_config.json`
+   *(In Claude Desktop, you can also open **Settings > Developer > Edit Config**.)*
+2. Add the `kacasql` server under `"mcpServers"` pointing directly to the `v1.0.0` GitHub release:
 
    ```json
    {
      "mcpServers": {
        "kacasql": {
-         "command": "/Users/<your-user>/.local/bin/uv",
-         "args": ["run", "--directory", "/absolute/path/to/kacasql", "kacasql"],
+         "command": "/Users/<your-user>/.local/bin/uvx",
+         "args": [
+           "--from",
+           "git+https://github.com/halovina/kacasql.git@v1.0.0",
+           "kacasql"
+         ],
          "env": {
-           "KACASQL_CONFIG": "/absolute/path/to/kacasql/connections.yaml",
+           "KACASQL_CONFIG": "/Users/<your-user>/.config/kacasql/connections.yaml",
            "LOCAL_PG_DSN": "postgresql://readonly_user:password@localhost:5432/mydb"
          }
        }
@@ -112,6 +118,34 @@ export LOCAL_PG_DSN="postgresql://readonly_user:password@localhost:5432/mydb"
    ```
 3. **Quit and reopen Claude Desktop** completely (Cmd+Q on macOS) so it loads the new MCP server.
 4. Click the tools icon in the chat input to verify `kacasql` tools are active.
+
+#### Alternative: Running from a Local Clone (for Development)
+
+If you want to contribute or run from local source code:
+
+```bash
+git clone https://github.com/halovina/kacasql.git
+cd kacasql
+uv sync
+cp config/connections.example.yaml connections.yaml
+```
+
+Then configure `"command"` and `"args"` in Antigravity IDE or Claude Desktop using `uv run`:
+
+```json
+{
+  "mcpServers": {
+    "kacasql": {
+      "command": "/Users/<your-user>/.local/bin/uv",
+      "args": ["run", "--directory", "/absolute/path/to/kacasql", "kacasql"],
+      "env": {
+        "KACASQL_CONFIG": "/absolute/path/to/kacasql/connections.yaml",
+        "LOCAL_PG_DSN": "postgresql://readonly_user:password@localhost:5432/mydb"
+      }
+    }
+  }
+}
+```
 
 #### Multi-Connection Example (`env`)
 
@@ -138,7 +172,7 @@ Once connected, try asking your AI assistant:
 
 #### Troubleshooting
 
-- `spawn uv ENOENT` **/ command not found**: Replace `"uv"` with the full binary path returned by `which uv` (e.g. `/Users/<your-user>/.local/bin/uv`).
+- **`spawn uvx ENOENT` / `spawn uv ENOENT`**: Replace `"uvx"` or `"uv"` with the full binary path returned by `which uvx` / `which uv` (e.g. `/Users/<your-user>/.local/bin/uvx`).
 - **Config file not found**: Make sure `KACASQL_CONFIG` points to an absolute path and that `connections.yaml` exists (copy from `config/connections.example.yaml`).
 - **Inspecting logs**: KacaSQL emits all logs and JSON audit entries strictly to `stderr` (never `stdout`). You can test startup manually via:
 

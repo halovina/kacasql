@@ -67,7 +67,7 @@ connections:
 
 1. Open (or create) your global Antigravity MCP config file:
    - **macOS / Linux**: `~/.gemini/config/mcp_config.json`
-2. Add the `kacasql` server under `"mcpServers"` pointing directly to the `v1.0.0` GitHub release:
+2. Add the `kacasql` server under `"mcpServers"` pointing directly to the `v1.0.1` GitHub release:
 
    ```json
    {
@@ -76,7 +76,7 @@ connections:
          "command": "/Users/<your-user>/.local/bin/uvx",
          "args": [
            "--from",
-           "git+https://github.com/halovina/kacasql.git@v1.0.0",
+           "git+https://github.com/halovina/kacasql.git@v1.0.1",
            "kacasql"
          ],
          "env": {
@@ -96,7 +96,7 @@ connections:
    - **Windows**: `%APPDATA%\Claude\claude_desktop_config.json`
    - **Linux**: `~/.config/Claude/claude_desktop_config.json`
    *(In Claude Desktop, you can also open **Settings > Developer > Edit Config**.)*
-2. Add the `kacasql` server under `"mcpServers"` pointing directly to the `v1.0.0` GitHub release:
+2. Add the `kacasql` server under `"mcpServers"` pointing directly to the `v1.0.1` GitHub release:
 
    ```json
    {
@@ -105,7 +105,7 @@ connections:
          "command": "/Users/<your-user>/.local/bin/uvx",
          "args": [
            "--from",
-           "git+https://github.com/halovina/kacasql.git@v1.0.0",
+           "git+https://github.com/halovina/kacasql.git@v1.0.1",
            "kacasql"
          ],
          "env": {

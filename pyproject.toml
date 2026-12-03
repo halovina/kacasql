@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "kacasql"
-version = "1.0.0"
+version = "1.0.1"
 description = "Strict read-only, multi-connection MCP server for PostgreSQL and MySQL built for backend developers."
 readme = "README.md"
 license = { text = "MIT" }
@@ -15,6 +15,7 @@ authors = [
 keywords = ["mcp", "postgresql", "mysql", "database", "sql", "read-only", "ai"]
 classifiers = [
     "Development Status :: 5 - Production/Stable",
+    "Environment :: Console",
     "Intended Audience :: Developers",
     "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
@@ -35,8 +36,10 @@ dependencies = [
 
 [project.urls]
 Homepage = "https://github.com/halovina/kacasql"
+Documentation = "https://github.com/halovina/kacasql#readme"
 Repository = "https://github.com/halovina/kacasql"
 Issues = "https://github.com/halovina/kacasql/issues"
+Changelog = "https://github.com/halovina/kacasql/releases"
 
 [project.scripts]
 kacasql = "kacasql.main:main"
@@ -49,6 +52,17 @@ dev = [
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/kacasql"]
+
+[tool.hatch.build.targets.sdist]
+include = [
+    "src/kacasql",
+    "tests",
+    "config/connections.example.yaml",
+    "README.md",
+    "LICENSE",
+    "SECURITY.md",
+    "pyproject.toml",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

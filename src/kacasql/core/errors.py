@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
-# Patterns that may contain credentials or connection strings.
+# Patterns that may contain credentials, hostnames, or connection strings.
 _SENSITIVE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (
         re.compile(r"(postgres(?:ql)?|mysql(?:\+\w+)?)://[^\s'\"`]+", re.IGNORECASE),
@@ -14,6 +14,49 @@ _SENSITIVE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (
         re.compile(r"(password|passwd|pwd|secret|token)\s*=\s*[^\s;,'\"]+", re.IGNORECASE),
         r"\1=***REDACTED***",
+    ),
+    # libpq URI percent-encoding error echoes raw password/userinfo token
+    (
+        re.compile(r'(invalid percent-encoded token:\s*)"[^"]*"', re.IGNORECASE),
+        r'\1"***REDACTED***"',
+    ),
+    (
+        re.compile(r"(invalid percent-encoded token:\s*)[^\s,;\"']+", re.IGNORECASE),
+        r"\1***REDACTED***",
+    ),
+    # libpq conninfo parsing error may echo raw credential fragments
+    (
+        re.compile(r'(missing "=" after\s+)"[^"]*"(\s+in connection info string)', re.IGNORECASE),
+        r'\1"***REDACTED***"\2',
+    ),
+    # libpq connection failure host/port leakage
+    (
+        re.compile(r'(connection to server at\s+)"[^"]+"(?:,\s*port\s+\d+)?', re.IGNORECASE),
+        r'\1"***REDACTED***"',
+    ),
+    (
+        re.compile(
+            r"(host:\s*)'[^']+'(?:,\s*port:\s*'[^']+')?(?:,\s*hostaddr:\s*'[^']+')?",
+            re.IGNORECASE,
+        ),
+        r"\1'***REDACTED***'",
+    ),
+    # PostgreSQL / MySQL auth & connection host/username leakage
+    (
+        re.compile(r"(Can't connect to MySQL server on\s+)'[^']+'", re.IGNORECASE),
+        r"\1'***REDACTED***'",
+    ),
+    (
+        re.compile(r"(Access denied for user\s+)'[^']+'@'[^']+'", re.IGNORECASE),
+        r"\1'***REDACTED***'@'***REDACTED***'",
+    ),
+    (
+        re.compile(r'(for user\s+)"[^"]+"', re.IGNORECASE),
+        r'\1"***REDACTED***"',
+    ),
+    (
+        re.compile(r"(for user\s+)'[^']+'", re.IGNORECASE),
+        r"\1'***REDACTED***'",
     ),
 )
 

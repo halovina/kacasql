@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
+import re
 import ssl
 import time
 from contextlib import asynccontextmanager
@@ -36,9 +38,14 @@ from kacasql.core.errors import (
     KacaSQLError,
     QueryTimeoutError,
     SQLGuardError,
+    sanitize_message,
 )
+from kacasql.core.logging_utils import configure_driver_logging
+
+logger = logging.getLogger("kacasql.adapters.mysql")
 
 _MYSQL_SYSTEM_SCHEMAS = ("mysql", "information_schema", "performance_schema", "sys")
+_INVALID_PERCENT_RE = re.compile(r"%(?![0-9A-Fa-f]{2})")
 
 
 def _quote_ident(name: str) -> str:
@@ -57,18 +64,63 @@ def _format_bytes(size: int | None) -> str | None:
     return f"{int(size)} B"
 
 
-def _parse_mysql_dsn(dsn: str, connection_id: str) -> dict[str, Any]:
-    """Parse a mysql:// DSN string into aiomysql keyword arguments."""
-    parsed = urlparse(dsn)
-    scheme = (parsed.scheme or "").lower()
-    if scheme not in ("mysql", "mysql+aiomysql", "mysql+pymysql"):
+def _parse_mysql_dsn(dsn: str, connection_id: str, dsn_env: str = "") -> dict[str, Any]:
+    """Validate and parse a mysql:// DSN string into aiomysql keyword arguments."""
+    env_label = f" in '{dsn_env}'" if dsn_env else ""
+
+    if "://" not in dsn:
         raise ConfigError(
-            f"Invalid MySQL DSN scheme '{scheme}' for connection '{connection_id}'.",
+            f"Invalid MySQL DSN{env_label} for connection '{connection_id}': missing URI scheme.",
             hint="Use a DSN formatted as mysql://user:password@host:3306/database.",
         )
+
+    scheme = dsn.split("://", 1)[0].lower()
+    if scheme not in ("mysql", "mysql+aiomysql", "mysql+pymysql"):
+        raise ConfigError(
+            f"Invalid MySQL DSN scheme '{scheme}'{env_label} for connection '{connection_id}'.",
+            hint="Use a DSN formatted as mysql://user:password@host:3306/database.",
+        )
+
+    if _INVALID_PERCENT_RE.search(dsn):
+        raise ConfigError(
+            f"Invalid MySQL DSN{env_label} for connection '{connection_id}': "
+            "contains an unencoded '%' character (invalid URL percent-encoding).",
+            hint=(
+                "URL-encode literal '%' characters in the DSN username/password as '%25' "
+                "(and other reserved URI characters such as '@' -> '%40', '#' -> '%23', ':' -> '%3A')."
+            ),
+        )
+
+    parsed = urlparse(dsn)
+    if parsed.fragment:
+        raise ConfigError(
+            f"Invalid MySQL DSN{env_label} for connection '{connection_id}': "
+            "contains an unexpected '#' character (URL fragment).",
+            hint="If the password contains '#', URL-encode it as '%23'.",
+        )
+
+    if parsed.netloc.count("@") > 1:
+        raise ConfigError(
+            f"Invalid MySQL DSN{env_label} for connection '{connection_id}': "
+            "contains an unencoded '@' character in credentials.",
+            hint="If the username or password contains '@', URL-encode it as '%40'.",
+        )
+
+    try:
+        port = parsed.port or 3306
+    except ValueError as exc:
+        raise ConfigError(
+            f"Invalid MySQL DSN{env_label} for connection '{connection_id}': "
+            "malformed authority or invalid port number.",
+            hint=(
+                "Verify the port is a valid integer and URL-encode special characters "
+                "(':', '@', '#', '%') in the username/password."
+            ),
+        ) from exc
+
     if not parsed.hostname:
         raise ConfigError(
-            f"MySQL DSN for connection '{connection_id}' is missing a hostname.",
+            f"MySQL DSN{env_label} for connection '{connection_id}' is missing a hostname.",
             hint="Use a DSN formatted as mysql://user:password@host:3306/database.",
         )
 
@@ -77,7 +129,7 @@ def _parse_mysql_dsn(dsn: str, connection_id: str) -> dict[str, Any]:
 
     kwargs: dict[str, Any] = {
         "host": parsed.hostname,
-        "port": parsed.port or 3306,
+        "port": port,
         "user": unquote(parsed.username) if parsed.username else "",
         "password": unquote(parsed.password) if parsed.password else "",
         "db": db_name or None,
@@ -90,6 +142,75 @@ def _parse_mysql_dsn(dsn: str, connection_id: str) -> dict[str, Any]:
         kwargs["ssl"] = ssl.create_default_context()
 
     return kwargs
+
+
+def _classify_mysql_connection_error(
+    exc: Exception, *, connection_id: str, dsn_env: str
+) -> tuple[str, str]:
+    """Return a clear, credential-free (reason, hint) pair for a MySQL connection error."""
+    if isinstance(exc, (TimeoutError, asyncio.TimeoutError)):
+        return (
+            "connection timed out while reaching the MySQL server.",
+            f"Verify network/firewall/VPN connectivity and that the server in '{dsn_env}' is reachable.",
+        )
+
+    err_code: int | None = None
+    raw = str(exc).strip()
+    if isinstance(exc, pymysql.MySQLError) and exc.args:
+        if isinstance(exc.args[0], int):
+            err_code = exc.args[0]
+        if len(exc.args) > 1:
+            raw = str(exc.args[1]).strip()
+
+    lower = raw.lower()
+
+    if err_code == 1045 or "access denied for user" in lower:
+        return (
+            "authentication failed (access denied for configured user/password).",
+            f"Verify the username and password in '{dsn_env}' (ensure special characters are URL-encoded).",
+        )
+    if err_code == 1049 or "unknown database" in lower:
+        return (
+            "target database does not exist.",
+            f"Verify the database name in '{dsn_env}'.",
+        )
+    if "connection refused" in lower:
+        return (
+            "connection refused by MySQL server.",
+            f"Verify MySQL is running, reachable, and listening on the host/port configured in '{dsn_env}'.",
+        )
+    if any(
+        needle in lower
+        for needle in (
+            "nodename nor servname",
+            "name or service not known",
+            "getaddrinfo failed",
+            "temporary failure in name resolution",
+        )
+    ):
+        return (
+            "DNS resolution failed for MySQL host.",
+            f"Verify the hostname in '{dsn_env}' and your network/VPN connectivity.",
+        )
+    if "cryptography" in lower and ("sha256_password" in lower or "caching_sha2_password" in lower):
+        return (
+            "MySQL 8 authentication requires the 'cryptography' package for caching_sha2_password/sha256_password.",
+            "Install 'cryptography' in the KacaSQL environment or enable TLS/SSL in the DSN.",
+        )
+    if any(needle in lower for needle in ("ssl", "tls", "certificate", "secure transport")):
+        return (
+            "SSL/TLS handshake or server transport policy rejected the connection.",
+            f"Check SSL parameters (e.g. '?ssl=true') in '{dsn_env}'.",
+        )
+    if "timeout" in lower or "timed out" in lower:
+        return (
+            "connection timed out while reaching the MySQL server.",
+            f"Verify network/firewall/VPN connectivity and that the server in '{dsn_env}' is reachable.",
+        )
+    return (
+        sanitize_message(raw) or exc.__class__.__name__,
+        f"Verify the MySQL server is reachable and '{dsn_env}' is valid.",
+    )
 
 
 def _extract_mysql_explain_warnings(plan_node: Any, warnings: list[str]) -> None:
@@ -143,8 +264,9 @@ class MySQLAdapter(BaseDatabaseAdapter):
             if self._pool is not None:
                 return self._pool
 
+            configure_driver_logging()
             dsn = self.config.resolve_dsn()
-            conn_kwargs = _parse_mysql_dsn(dsn, self.config.connection_id)
+            conn_kwargs = _parse_mysql_dsn(dsn, self.config.connection_id, self.config.dsn_env)
             self._default_db = conn_kwargs.get("db")
 
             try:
@@ -158,9 +280,19 @@ class MySQLAdapter(BaseDatabaseAdapter):
                     timeout=float(self.config.query_timeout_sec),
                 )
             except Exception as exc:
+                reason, hint = _classify_mysql_connection_error(
+                    exc,
+                    connection_id=self.config.connection_id,
+                    dsn_env=self.config.dsn_env,
+                )
+                logger.error(
+                    "MySQL connection failed for '%s': %s",
+                    self.config.connection_id,
+                    reason,
+                )
                 raise DatabaseExecutionError(
-                    f"Failed to connect to MySQL for '{self.config.connection_id}': {exc}",
-                    hint="Verify the MySQL server is reachable and the DSN environment variable is valid.",
+                    f"Failed to connect to MySQL for '{self.config.connection_id}': {reason}",
+                    hint=hint,
                 ) from exc
 
             self._pool = pool

@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import logging
+import re
 import time
 from contextlib import asynccontextmanager
 from typing import Any, AsyncIterator
+from urllib.parse import urlparse
 
 import psycopg
+from psycopg import conninfo as pg_conninfo
 from psycopg import errors as pg_errors
 from psycopg import sql as pg_sql
 from psycopg_pool import AsyncConnectionPool
@@ -28,13 +32,159 @@ from kacasql.adapters.base import (
     TableDetail,
     TableInfo,
 )
-from kacasql.core.config import EffectiveConnectionConfig
+from kacasql.core.config import EffectiveConnectionConfig, has_valid_uri_host_ports
 from kacasql.core.errors import (
+    ConfigError,
     DatabaseExecutionError,
     KacaSQLError,
     QueryTimeoutError,
     SQLGuardError,
+    sanitize_message,
 )
+from kacasql.core.logging_utils import configure_driver_logging
+
+logger = logging.getLogger("kacasql.adapters.postgres")
+
+_INVALID_PERCENT_RE = re.compile(r"%(?![0-9A-Fa-f]{2})")
+
+
+def _validate_postgres_dsn(dsn: str, *, connection_id: str, dsn_env: str) -> None:
+    """Validate a PostgreSQL DSN before creating AsyncConnectionPool.
+
+    Raises a fail-fast, credential-free ConfigError with a clear explanation of what is
+    wrong so libpq never logs plaintext password tokens or retries for 15s on syntax errors.
+    """
+    if "://" in dsn:
+        scheme = dsn.split("://", 1)[0].lower()
+        if scheme not in ("postgres", "postgresql"):
+            raise ConfigError(
+                f"Invalid PostgreSQL DSN scheme '{scheme}' in '{dsn_env}' for connection '{connection_id}'.",
+                hint="Use a PostgreSQL URI starting with 'postgresql://' or 'postgres://', or a libpq key=value string.",
+            )
+
+        if _INVALID_PERCENT_RE.search(dsn):
+            raise ConfigError(
+                f"Invalid PostgreSQL DSN in '{dsn_env}' for connection '{connection_id}': "
+                "contains an unencoded '%' character (invalid URL percent-encoding).",
+                hint=(
+                    "URL-encode literal '%' characters in the DSN username/password as '%25' "
+                    "(and other reserved URI characters such as '@' -> '%40', '#' -> '%23', ':' -> '%3A')."
+                ),
+            )
+
+        parsed = urlparse(dsn)
+        if parsed.fragment:
+            raise ConfigError(
+                f"Invalid PostgreSQL DSN in '{dsn_env}' for connection '{connection_id}': "
+                "contains an unexpected '#' character (URL fragment).",
+                hint="If the password contains '#', URL-encode it as '%23'.",
+            )
+
+        if parsed.netloc.count("@") > 1:
+            raise ConfigError(
+                f"Invalid PostgreSQL DSN in '{dsn_env}' for connection '{connection_id}': "
+                "contains an unencoded '@' character in credentials.",
+                hint="If the username or password contains '@', URL-encode it as '%40'.",
+            )
+
+        if not has_valid_uri_host_ports(parsed.netloc):
+            raise ConfigError(
+                f"Invalid PostgreSQL DSN in '{dsn_env}' for connection '{connection_id}': "
+                "malformed authority or invalid port number.",
+                hint=(
+                    "Verify the port is a valid integer and URL-encode special characters "
+                    "(':', '@', '#', '%') in the username/password."
+                ),
+            )
+
+        if not parsed.hostname and "host=" not in parsed.query:
+            raise ConfigError(
+                f"Invalid PostgreSQL DSN in '{dsn_env}' for connection '{connection_id}': missing hostname.",
+                hint="Use a DSN formatted as postgresql://user:password@host:5432/database.",
+            )
+
+    try:
+        pg_conninfo.conninfo_to_dict(dsn)
+    except Exception as exc:
+        raw_lower = str(exc).lower()
+        if "percent-encoded" in raw_lower:
+            raise ConfigError(
+                f"Invalid PostgreSQL DSN in '{dsn_env}' for connection '{connection_id}': "
+                "invalid URL percent-encoding.",
+                hint="URL-encode literal '%' in the DSN username/password as '%25'.",
+            ) from exc
+        if 'missing "="' in raw_lower:
+            raise ConfigError(
+                f"Invalid PostgreSQL DSN in '{dsn_env}' for connection '{connection_id}': "
+                "malformed key=value connection string (missing '=').",
+                hint="Use a valid 'postgresql://user:password@host:5432/db' URI or 'host=... dbname=...' key=value string.",
+            ) from exc
+        raise ConfigError(
+            f"Invalid PostgreSQL DSN in '{dsn_env}' for connection '{connection_id}': "
+            f"{sanitize_message(str(exc).strip())}",
+            hint="Verify the DSN format and URL-encode any special characters in credentials.",
+        ) from exc
+
+
+def _classify_pg_connection_error(
+    exc: Exception, *, connection_id: str, dsn_env: str
+) -> tuple[str, str]:
+    """Return a clear, credential-free (reason, hint) pair for a PostgreSQL connection error."""
+    raw = str(exc).strip()
+    lower = raw.lower()
+
+    if "percent-encoded" in lower:
+        return (
+            "invalid URL percent-encoding in DSN (likely an unencoded '%' in password).",
+            f"URL-encode literal '%' as '%25' in '{dsn_env}'.",
+        )
+    if "password authentication failed" in lower or "authentication failed" in lower:
+        return (
+            "authentication failed (invalid username or password).",
+            f"Verify the username and password in '{dsn_env}' (ensure special characters are URL-encoded).",
+        )
+    if "database" in lower and "does not exist" in lower:
+        return (
+            "target database does not exist.",
+            f"Verify the database name in '{dsn_env}'.",
+        )
+    if "role" in lower and "does not exist" in lower:
+        return (
+            "database role/user does not exist.",
+            f"Verify the username in '{dsn_env}'.",
+        )
+    if "connection refused" in lower:
+        return (
+            "connection refused by database server.",
+            f"Verify PostgreSQL is running, reachable, and listening on the host/port configured in '{dsn_env}'.",
+        )
+    if any(
+        needle in lower
+        for needle in (
+            "nodename nor servname",
+            "name or service not known",
+            "could not translate host name",
+            "temporary failure in name resolution",
+        )
+    ):
+        return (
+            "DNS resolution failed for database host.",
+            f"Verify the hostname in '{dsn_env}' and your network/VPN connectivity.",
+        )
+    if any(needle in lower for needle in ("ssl", "pg_hba.conf", "no encryption", "certificate")):
+        return (
+            "SSL/TLS handshake or pg_hba.conf policy rejected the connection.",
+            f"Check SSL parameters (e.g. '?sslmode=require') in '{dsn_env}' or server access rules.",
+        )
+    if "timeout" in lower or "timed out" in lower:
+        return (
+            "connection timed out while reaching the database server.",
+            f"Verify network/firewall/VPN connectivity and that the server in '{dsn_env}' is reachable.",
+        )
+    return (
+        sanitize_message(raw) or exc.__class__.__name__,
+        f"Verify the database is reachable and '{dsn_env}' is valid.",
+    )
 
 
 def _extract_explain_warnings(plan_node: Any, warnings: list[str]) -> None:
@@ -90,9 +240,28 @@ class PostgresAdapter(BaseDatabaseAdapter):
             if self._pool is not None:
                 return self._pool
 
+            configure_driver_logging()
             dsn = self.config.resolve_dsn()
+            _validate_postgres_dsn(
+                dsn,
+                connection_id=self.config.connection_id,
+                dsn_env=self.config.dsn_env,
+            )
+
+            last_connect_error: list[Exception] = []
+
+            class _TrackingAsyncConnection(psycopg.AsyncConnection[Any]):
+                @classmethod
+                async def connect(cls, conninfo: str = "", **kwargs: Any) -> Any:
+                    try:
+                        return await super().connect(conninfo, **kwargs)
+                    except Exception as conn_exc:
+                        last_connect_error[:] = [conn_exc]
+                        raise
+
             pool = AsyncConnectionPool(
                 conninfo=dsn,
+                connection_class=_TrackingAsyncConnection,
                 min_size=self.config.pool_min_size,
                 max_size=self.config.pool_max_size,
                 open=False,
@@ -102,9 +271,20 @@ class PostgresAdapter(BaseDatabaseAdapter):
                 await pool.open(wait=True, timeout=float(self.config.query_timeout_sec))
             except Exception as exc:
                 await pool.close()
+                root_exc = last_connect_error[0] if last_connect_error else exc
+                reason, hint = _classify_pg_connection_error(
+                    root_exc,
+                    connection_id=self.config.connection_id,
+                    dsn_env=self.config.dsn_env,
+                )
+                logger.error(
+                    "PostgreSQL connection failed for '%s': %s",
+                    self.config.connection_id,
+                    reason,
+                )
                 raise DatabaseExecutionError(
-                    f"Failed to connect to PostgreSQL for '{self.config.connection_id}': {exc}",
-                    hint="Verify the database is reachable and the DSN environment variable is valid.",
+                    f"Failed to connect to PostgreSQL for '{self.config.connection_id}': {reason}",
+                    hint=hint,
                 ) from exc
             self._pool = pool
             return pool

@@ -12,21 +12,64 @@ from datetime import datetime, timezone
 from typing import Any
 
 
+from kacasql.core.errors import sanitize_message
+
+_DRIVER_LOGGERS_TO_SANITIZE: tuple[str, ...] = ("psycopg.pool", "psycopg", "aiomysql", "pymysql")
+
+
+class SanitizingFilter(logging.Filter):
+    """Logging filter that strips DSNs, passwords, usernames, and hosts from log records."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            rendered = record.getMessage()
+        except Exception:
+            rendered = str(record.msg)
+        record.msg = sanitize_message(rendered)
+        record.args = ()
+        if record.exc_text:
+            record.exc_text = sanitize_message(record.exc_text)
+        return True
+
+
+def _build_stderr_handler() -> logging.Handler:
+    handler = logging.StreamHandler(sys.stderr)
+    formatter = logging.Formatter(
+        fmt="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+        datefmt="%Y-%m-%dT%H:%M:%SZ",
+    )
+    handler.setFormatter(formatter)
+    handler.addFilter(SanitizingFilter())
+    return handler
+
+
+def configure_driver_logging() -> None:
+    """Suppress noisy driver retry logs and sanitize any emitted driver errors.
+
+    Prevents `psycopg.pool` from falling through to `logging.lastResort` and printing
+    raw libpq errors (which can contain plaintext passwords or hosts) to stderr.
+    """
+    for logger_name in _DRIVER_LOGGERS_TO_SANITIZE:
+        driver_logger = logging.getLogger(logger_name)
+        driver_logger.setLevel(logging.ERROR)
+        driver_logger.propagate = False
+
+        if not any(isinstance(f, SanitizingFilter) for f in driver_logger.filters):
+            driver_logger.addFilter(SanitizingFilter())
+        if not driver_logger.handlers:
+            driver_logger.addHandler(_build_stderr_handler())
+
+
 def configure_logging(level: int = logging.INFO) -> logging.Logger:
-    """Configure the `kacasql` logger to emit strictly to stderr."""
+    """Configure the `kacasql` logger and driver loggers to emit sanitized logs to stderr."""
     logger = logging.getLogger("kacasql")
     logger.setLevel(level)
     logger.propagate = False
 
     if not logger.handlers:
-        handler = logging.StreamHandler(sys.stderr)
-        formatter = logging.Formatter(
-            fmt="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-            datefmt="%Y-%m-%dT%H:%M:%SZ",
-        )
-        handler.setFormatter(formatter)
-        logger.addHandler(handler)
+        logger.addHandler(_build_stderr_handler())
 
+    configure_driver_logging()
     return logger
 
 

@@ -2,14 +2,92 @@
 
 from __future__ import annotations
 
+import logging
 import os
+import re
 from pathlib import Path
 from typing import Literal
+from urllib.parse import quote, urlparse
 
 import yaml
 from pydantic import BaseModel, Field, ValidationError, model_validator
 
 from kacasql.core.errors import ConfigError
+
+logger = logging.getLogger("kacasql.config")
+
+_SUPPORTED_URI_SCHEMES = frozenset(
+    {"postgres", "postgresql", "mysql", "mysql+aiomysql", "mysql+pymysql"}
+)
+_INVALID_PERCENT_RE = re.compile(r"%(?![0-9A-Fa-f]{2})")
+
+
+def has_valid_uri_host_ports(netloc: str) -> bool:
+    """Validate single-host or comma-separated multi-host `host[:port]` authority entries."""
+    hostport_part = netloc.rsplit("@", 1)[-1]
+    if not hostport_part:
+        return True
+    for entry in hostport_part.split(","):
+        if not entry:
+            return False
+        parsed_entry = urlparse(f"//{entry}")
+        try:
+            _ = parsed_entry.port
+        except ValueError:
+            return False
+        if not parsed_entry.hostname:
+            return False
+    return True
+
+
+def _is_clean_db_uri(dsn: str) -> bool:
+    """Return True if a database URI is already well-formed and properly percent-encoded."""
+    if _INVALID_PERCENT_RE.search(dsn):
+        return False
+    parsed = urlparse(dsn)
+    if parsed.fragment:
+        return False
+    if parsed.netloc.count("@") > 1:
+        return False
+    if not has_valid_uri_host_ports(parsed.netloc):
+        return False
+    return bool(parsed.hostname) or "host=" in parsed.query
+
+
+def normalize_dsn_uri(dsn: str, *, connection_id: str | None = None) -> str:
+    """Auto URL-encode unencoded special characters in URI credentials (user/password).
+
+    Works for both PostgreSQL (`postgresql://`, `postgres://`) and MySQL
+    (`mysql://`, `mysql+aiomysql://`, `mysql+pymysql://`) URIs while leaving
+    already-encoded URIs and libpq key=value strings untouched (idempotent).
+    """
+    if "://" not in dsn:
+        return dsn
+
+    scheme, rest = dsn.split("://", 1)
+    if scheme.lower() not in _SUPPORTED_URI_SCHEMES:
+        return dsn
+
+    if _is_clean_db_uri(dsn):
+        return dsn
+
+    if "@" not in rest:
+        return dsn
+
+    userinfo, host_and_tail = rest.rsplit("@", 1)
+    if ":" in userinfo:
+        raw_user, raw_password = userinfo.split(":", 1)
+        encoded_userinfo = f"{quote(raw_user, safe='')}:{quote(raw_password, safe='')}"
+    else:
+        encoded_userinfo = quote(userinfo, safe="")
+
+    normalized = f"{scheme}://{encoded_userinfo}@{host_and_tail}"
+    if normalized != dsn and connection_id:
+        logger.info(
+            "Auto URL-encoded unencoded special characters in DSN credentials for connection '%s'.",
+            connection_id,
+        )
+    return normalized
 
 DEFAULT_CONFIG_ENV = "KACASQL_CONFIG"
 DEFAULT_CONFIG_PATH = "connections.yaml"
@@ -79,14 +157,18 @@ class EffectiveConnectionConfig(BaseModel):
     masked_columns: list[str]
 
     def resolve_dsn(self) -> str:
-        """Read the database DSN lazily from the configured environment variable."""
+        """Read the database DSN lazily from the configured environment variable.
+
+        Automatically URL-encodes unencoded special characters in URI credentials
+        (such as '%', '@', '#', ':', '/', '?') for both PostgreSQL and MySQL.
+        """
         dsn = os.environ.get(self.dsn_env)
         if not dsn or not dsn.strip():
             raise ConfigError(
                 f"Environment variable '{self.dsn_env}' is not set for connection '{self.connection_id}'.",
                 hint=f"Export {self.dsn_env} with a valid connection string before using '{self.connection_id}'.",
             )
-        return dsn.strip()
+        return normalize_dsn_uri(dsn.strip(), connection_id=self.connection_id)
 
     def to_public_info(self) -> PublicConnectionInfo:
         """Return safe metadata about this connection without any credentials."""

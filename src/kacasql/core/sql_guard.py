@@ -6,6 +6,7 @@ import sqlglot
 from sqlglot import exp
 from sqlglot.errors import ParseError
 
+from kacasql.core.access_control import AccessPolicy, validate_sql_access
 from kacasql.core.errors import SQLGuardError
 
 # Root AST node types permitted for read-only queries.
@@ -126,10 +127,15 @@ def _extract_function_name(node: exp.Expression) -> str | None:
     return None
 
 
-def validate_read_only_sql(sql: str, *, dialect: str = "postgres") -> str:
-    """Validate that `sql` is a single, strictly read-only query.
+def validate_read_only_sql(
+    sql: str,
+    *,
+    dialect: str = "postgres",
+    access_policy: AccessPolicy | None = None,
+) -> str:
+    """Validate that `sql` is a single, strictly read-only query and obeys access control.
 
-    Returns the stripped SQL statement if valid, or raises `SQLGuardError`.
+    Returns the stripped SQL statement if valid, or raises `SQLGuardError` / `AccessControlError`.
     """
     if not sql or not sql.strip():
         raise SQLGuardError(
@@ -195,5 +201,8 @@ def validate_read_only_sql(sql: str, *, dialect: str = "postgres") -> str:
                 f"Forbidden database function call detected: '{func_name}()'.",
                 hint="Functions that access server files, mutate state, or open external links are blocked.",
             )
+
+    if access_policy is not None:
+        validate_sql_access(root, access_policy)
 
     return cleaned_sql

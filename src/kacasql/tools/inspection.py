@@ -7,10 +7,31 @@ from typing import Any
 
 from mcp.server.mcpserver import MCPServer
 
+from kacasql.core.access_control import AccessPolicy
 from kacasql.core.connection_manager import ConnectionManager
-from kacasql.core.errors import format_error_for_llm
-from kacasql.core.formatter import format_rows
+from kacasql.core.errors import AccessControlError, format_error_for_llm
+from kacasql.core.formatter import build_truncation_meta, format_query_rows
 from kacasql.core.logging_utils import audit_log
+
+
+def _precheck_table_access(
+    policy: AccessPolicy,
+    *,
+    engine: str,
+    table: str,
+    schema: str,
+) -> None:
+    """Enforce table/schema access before hitting the DB (handling MySQL's default 'public' fallback)."""
+    if engine == "postgres" or schema != "public":
+        policy.check_table_access(table, schema=schema)
+    else:
+        # For MySQL when schema='public', check table blocklist immediately;
+        # resolved schema is verified right after adapter resolves active DB.
+        if policy.is_table_blocked(table, schema=None):
+            raise AccessControlError(
+                f"Access to table '{table}' is blocked by connection guardrails.",
+                hint="This table is restricted by `blocked_tables` policy. Inspect another permitted table.",
+            )
 
 
 def register_inspection_tools(mcp: MCPServer, manager: ConnectionManager) -> None:
@@ -34,7 +55,12 @@ def register_inspection_tools(mcp: MCPServer, manager: ConnectionManager) -> Non
         try:
             resolved_id = manager.resolve_connection_id(connection_id)
             adapter = await manager.get_adapter(resolved_id)
+            policy = AccessPolicy.from_config(adapter.config)
+            _precheck_table_access(policy, engine=adapter.config.engine, table=table, schema=schema)
+
             detail = await adapter.describe_table(table=table, schema=schema)
+            policy.check_table_access(detail.table, schema=detail.schema_name)
+
             audit_log(
                 tool="describe_table",
                 connection_id=resolved_id,
@@ -45,6 +71,16 @@ def register_inspection_tools(mcp: MCPServer, manager: ConnectionManager) -> Non
             payload = detail.model_dump()
             payload["connection_id"] = resolved_id
             return payload
+        except AccessControlError as exc:
+            audit_log(
+                tool="describe_table",
+                connection_id=resolved_id,
+                status="blocked",
+                duration_ms=(time.perf_counter() - start) * 1000.0,
+                block_reason=exc.message,
+                detail=exc.message,
+            )
+            return format_error_for_llm(exc)
         except Exception as exc:
             audit_log(
                 tool="describe_table",
@@ -73,7 +109,13 @@ def register_inspection_tools(mcp: MCPServer, manager: ConnectionManager) -> Non
         try:
             resolved_id = manager.resolve_connection_id(connection_id)
             adapter = await manager.get_adapter(resolved_id)
-            rel = await adapter.get_table_relationships(table=table, schema=schema)
+            policy = AccessPolicy.from_config(adapter.config)
+            _precheck_table_access(policy, engine=adapter.config.engine, table=table, schema=schema)
+
+            raw_rel = await adapter.get_table_relationships(table=table, schema=schema)
+            policy.check_table_access(raw_rel.table, schema=raw_rel.schema_name)
+            rel = policy.filter_relationships(raw_rel)
+
             audit_log(
                 tool="get_table_relationships",
                 connection_id=resolved_id,
@@ -84,6 +126,16 @@ def register_inspection_tools(mcp: MCPServer, manager: ConnectionManager) -> Non
             payload = rel.model_dump()
             payload["connection_id"] = resolved_id
             return payload
+        except AccessControlError as exc:
+            audit_log(
+                tool="get_table_relationships",
+                connection_id=resolved_id,
+                status="blocked",
+                duration_ms=(time.perf_counter() - start) * 1000.0,
+                block_reason=exc.message,
+                detail=exc.message,
+            )
+            return format_error_for_llm(exc)
         except Exception as exc:
             audit_log(
                 tool="get_table_relationships",
@@ -101,7 +153,7 @@ def register_inspection_tools(mcp: MCPServer, manager: ConnectionManager) -> Non
         schema: str = "public",
         limit: int = 5,
     ) -> dict[str, Any]:
-        """Fetch sample rows from a table with automatic PII masking and cell truncation.
+        """Fetch sample rows from a table with automatic column & value PII masking, cell truncation, and payload budget.
 
         Args:
             table: Table or view name.
@@ -115,30 +167,62 @@ def register_inspection_tools(mcp: MCPServer, manager: ConnectionManager) -> Non
             safe_limit = max(1, min(int(limit), 20))
             resolved_id = manager.resolve_connection_id(connection_id)
             adapter = await manager.get_adapter(resolved_id)
+            policy = AccessPolicy.from_config(adapter.config)
+            _precheck_table_access(policy, engine=adapter.config.engine, table=table, schema=schema)
+
             raw = await adapter.get_table_sample(table=table, schema=schema, limit=safe_limit)
-            formatted_rows, masked_applied = format_rows(
+            formatted = format_query_rows(
                 raw.columns,
                 raw.rows,
                 masked_patterns=adapter.config.masked_columns,
                 max_cell_chars=adapter.config.max_cell_chars,
+                max_payload_bytes=adapter.config.max_payload_bytes,
+                pii_value_presets=adapter.config.pii_value_presets,
+                custom_pii_value_patterns=adapter.config.custom_pii_value_patterns,
             )
+            meta = build_truncation_meta(
+                truncated_by_rows=False,
+                truncated_by_payload=formatted.truncated_by_payload,
+                returned_rows=len(formatted.rows),
+                payload_bytes=formatted.payload_bytes,
+                max_rows_applied=safe_limit,
+                max_payload_bytes=adapter.config.max_payload_bytes,
+            )
+
             audit_log(
                 tool="get_table_sample",
                 connection_id=resolved_id,
                 status="ok",
                 duration_ms=(time.perf_counter() - start) * 1000.0,
-                row_count=len(formatted_rows),
+                row_count=len(formatted.rows),
+                truncated=formatted.truncated_by_payload,
+                truncation_reason=meta["truncation_reason"] if meta else None,
             )
-            return {
+            response: dict[str, Any] = {
                 "connection_id": resolved_id,
                 "schema": schema,
                 "table": table,
                 "columns": raw.columns,
-                "rows": formatted_rows,
-                "row_count": len(formatted_rows),
+                "rows": formatted.rows,
+                "row_count": len(formatted.rows),
                 "execution_time_ms": raw.execution_time_ms,
-                "masked_columns_applied": masked_applied,
+                "masked_columns_applied": formatted.masked_columns_applied,
             }
+            if formatted.value_pii_redactions > 0:
+                response["value_pii_redactions"] = formatted.value_pii_redactions
+            if meta is not None:
+                response["_meta"] = meta
+            return response
+        except AccessControlError as exc:
+            audit_log(
+                tool="get_table_sample",
+                connection_id=resolved_id,
+                status="blocked",
+                duration_ms=(time.perf_counter() - start) * 1000.0,
+                block_reason=exc.message,
+                detail=exc.message,
+            )
+            return format_error_for_llm(exc)
         except Exception as exc:
             audit_log(
                 tool="get_table_sample",

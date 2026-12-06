@@ -6,6 +6,7 @@ import json
 
 from mcp.server.mcpserver import MCPServer
 
+from kacasql.core.access_control import AccessPolicy
 from kacasql.core.connection_manager import ConnectionManager
 from kacasql.core.errors import format_error_for_llm
 
@@ -18,7 +19,12 @@ def register_overview_resource(mcp: MCPServer, manager: ConnectionManager) -> No
         """Return database version, active extensions, server timezone, and non-system schemas."""
         try:
             adapter = await manager.get_adapter(connection_id)
+            policy = AccessPolicy.from_config(adapter.config)
             overview = await adapter.get_overview()
+            if policy.allowed_schemas is not None:
+                overview = overview.model_copy(
+                    update={"schemas": [s for s in overview.schemas if policy.is_schema_allowed(s)]}
+                )
             return json.dumps(overview.model_dump(), indent=2, ensure_ascii=False)
         except Exception as exc:
             return json.dumps(format_error_for_llm(exc), indent=2, ensure_ascii=False)

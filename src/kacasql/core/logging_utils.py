@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 
+from kacasql.core.audit import get_audit_writer, prepare_sql_for_audit
 from kacasql.core.errors import sanitize_message
 
 _DRIVER_LOGGERS_TO_SANITIZE: tuple[str, ...] = ("psycopg.pool", "psycopg", "aiomysql", "pymysql")
@@ -81,9 +82,17 @@ def audit_log(
     duration_ms: float,
     row_count: int | None = None,
     detail: str | None = None,
+    raw_sql: str | None = None,
+    dialect: str = "postgres",
+    ast_status: str | None = None,
+    block_reason: str | None = None,
+    truncated: bool | None = None,
+    truncation_reason: str | None = None,
 ) -> None:
-    """Emit a structured JSON audit record to stderr without sensitive values."""
+    """Emit a structured JSON audit record to stderr and optional local JSONL file without sensitive values."""
     logger = logging.getLogger("kacasql.audit")
+    writer = get_audit_writer()
+
     record: dict[str, Any] = {
         "ts": datetime.now(timezone.utc).isoformat(),
         "tool": tool,
@@ -93,6 +102,29 @@ def audit_log(
     }
     if row_count is not None:
         record["row_count"] = row_count
+    if ast_status is not None:
+        record["ast_status"] = ast_status
+    if block_reason is not None:
+        record["block_reason"] = sanitize_message(block_reason)
+    if truncated is not None:
+        record["truncated"] = truncated
+    if truncation_reason is not None:
+        record["truncation_reason"] = truncation_reason
     if detail is not None:
-        record["detail"] = detail
+        record["detail"] = sanitize_message(detail)
+
+    if raw_sql is not None:
+        redact_literals = writer.config.redact_sql_literals if writer is not None else True
+        max_sql_chars = writer.config.max_sql_chars if writer is not None else 2000
+        field_name, prepared_sql, sql_hash = prepare_sql_for_audit(
+            raw_sql,
+            dialect=dialect,
+            redact_literals=redact_literals,
+            max_sql_chars=max_sql_chars,
+        )
+        record[field_name] = prepared_sql
+        record["sql_hash"] = sql_hash
+
     logger.info(json.dumps(record, ensure_ascii=False))
+    if writer is not None and writer.enabled:
+        writer.write_record(record)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
 import re
 from pathlib import Path
@@ -101,6 +102,84 @@ DEFAULT_MASKED_COLUMNS: list[str] = [
     "nik",
 ]
 
+SUPPORTED_PII_VALUE_PRESETS: frozenset[str] = frozenset(
+    {"credit_card", "jwt", "id_nik", "id_npwp", "email"}
+)
+
+# Heuristic to reject obvious nested-quantifier ReDoS patterns such as (a+)+ or (.*)*
+_REDOS_NESTED_QUANTIFIER_RE = re.compile(r"\([^)]*[+*][^)]*\)\s*[+*?{]")
+
+DEFAULT_MAX_PAYLOAD_BYTES = 51_200
+DEFAULT_SCAN_ROW_THRESHOLD = 100_000
+DEFAULT_AUDIT_MAX_SQL_CHARS = 2_000
+DEFAULT_AUDIT_MAX_BYTES = 10_485_760  # 10 MB
+
+
+class PIIValuePatternConfig(BaseModel):
+    """User-defined regex pattern for value-level PII redaction."""
+
+    name: str = Field(min_length=1, max_length=64)
+    pattern: str = Field(min_length=1, max_length=256)
+
+    @model_validator(mode="after")
+    def validate_regex_safety(self) -> PIIValuePatternConfig:
+        if _REDOS_NESTED_QUANTIFIER_RE.search(self.pattern):
+            raise ValueError(
+                f"Custom PII regex '{self.name}' contains nested quantifiers that may cause catastrophic backtracking (ReDoS)."
+            )
+        try:
+            re.compile(self.pattern)
+        except re.error as exc:
+            raise ValueError(f"Invalid regex in custom PII pattern '{self.name}': {exc}") from exc
+        return self
+
+
+class GuardrailsConfig(BaseModel):
+    """Production guardrails block (v1.1+) supported in both defaults and per-connection config."""
+
+    timeout_ms: int | None = Field(default=None, ge=100, le=300_000)
+    default_max_rows: int | None = Field(default=None, ge=1, le=1000)
+    max_rows: int | None = Field(default=None, ge=1, le=5000)
+    hard_max_rows: int | None = Field(default=None, ge=1, le=5000)
+    max_cell_chars: int | None = Field(default=None, ge=50, le=50000)
+    max_payload_bytes: int | None = Field(default=None, ge=1024, le=5_242_880)
+    block_full_table_scan: bool | None = None
+    scan_row_threshold: int | None = Field(default=None, ge=1, le=1_000_000_000)
+    allowed_schemas: list[str] | None = None
+    blocked_tables: list[str] = Field(default_factory=list)
+    custom_pii_columns: list[str] = Field(default_factory=list)
+    pii_value_presets: list[str] = Field(default_factory=list)
+    custom_pii_value_patterns: list[PIIValuePatternConfig] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def validate_guardrails(self) -> GuardrailsConfig:
+        invalid_presets = [p for p in self.pii_value_presets if p not in SUPPORTED_PII_VALUE_PRESETS]
+        if invalid_presets:
+            supported = ", ".join(sorted(SUPPORTED_PII_VALUE_PRESETS))
+            raise ValueError(
+                f"Unknown pii_value_presets: {', '.join(invalid_presets)}. Supported presets: {supported}."
+            )
+        if self.allowed_schemas is not None:
+            cleaned = [s.strip() for s in self.allowed_schemas if s and s.strip()]
+            if not cleaned:
+                raise ValueError("allowed_schemas cannot be empty when explicitly specified.")
+            self.allowed_schemas = list(dict.fromkeys(cleaned))
+        self.blocked_tables = list(dict.fromkeys(t.strip() for t in self.blocked_tables if t and t.strip()))
+        self.custom_pii_columns = list(
+            dict.fromkeys(c.strip() for c in self.custom_pii_columns if c and c.strip())
+        )
+        self.pii_value_presets = list(dict.fromkeys(self.pii_value_presets))
+        return self
+
+
+class AuditConfig(BaseModel):
+    """Resolved local JSONL audit trail settings."""
+
+    audit_log_path: str | None = None
+    redact_sql_literals: bool = True
+    max_sql_chars: int = Field(default=DEFAULT_AUDIT_MAX_SQL_CHARS, ge=100, le=50000)
+    max_bytes: int = Field(default=DEFAULT_AUDIT_MAX_BYTES, ge=10_240, le=1_073_741_824)
+
 
 class DefaultsConfig(BaseModel):
     """Global default settings inherited by all connections unless overridden."""
@@ -112,10 +191,29 @@ class DefaultsConfig(BaseModel):
     pool_min_size: int = Field(default=1, ge=0, le=20)
     pool_max_size: int = Field(default=4, ge=1, le=50)
     masked_columns: list[str] = Field(default_factory=lambda: list(DEFAULT_MASKED_COLUMNS))
+    guardrails: GuardrailsConfig = Field(default_factory=GuardrailsConfig)
+    audit_log_path: str | None = None
+    audit_redact_sql_literals: bool = True
+    audit_max_sql_chars: int = Field(default=DEFAULT_AUDIT_MAX_SQL_CHARS, ge=100, le=50000)
+    audit_max_bytes: int = Field(default=DEFAULT_AUDIT_MAX_BYTES, ge=10_240, le=1_073_741_824)
 
     @model_validator(mode="after")
     def validate_bounds(self) -> DefaultsConfig:
-        if self.default_max_rows > self.hard_max_rows:
+        effective_hard = (
+            self.guardrails.max_rows
+            if self.guardrails.max_rows is not None
+            else (
+                self.guardrails.hard_max_rows
+                if self.guardrails.hard_max_rows is not None
+                else self.hard_max_rows
+            )
+        )
+        effective_default = (
+            self.guardrails.default_max_rows
+            if self.guardrails.default_max_rows is not None
+            else self.default_max_rows
+        )
+        if effective_default > effective_hard:
             raise ValueError("default_max_rows cannot be greater than hard_max_rows")
         if self.pool_min_size > self.pool_max_size:
             raise ValueError("pool_min_size cannot be greater than pool_max_size")
@@ -137,10 +235,11 @@ class ConnectionConfig(BaseModel):
     pool_min_size: int | None = Field(default=None, ge=0, le=20)
     pool_max_size: int | None = Field(default=None, ge=1, le=50)
     masked_columns: list[str] = Field(default_factory=list)
+    guardrails: GuardrailsConfig = Field(default_factory=GuardrailsConfig)
 
 
 class EffectiveConnectionConfig(BaseModel):
-    """Resolved connection configuration with defaults merged."""
+    """Resolved connection configuration with defaults and v1.1 guardrails merged."""
 
     connection_id: str
     engine: Literal["postgres", "mysql"]
@@ -149,12 +248,28 @@ class EffectiveConnectionConfig(BaseModel):
     access_mode: Literal["read_only"]
     description: str
     query_timeout_sec: int
+    timeout_ms: int | None = None
     default_max_rows: int
     hard_max_rows: int
     max_cell_chars: int
+    max_payload_bytes: int = DEFAULT_MAX_PAYLOAD_BYTES
+    block_full_table_scan: bool | None = None
+    scan_row_threshold: int = DEFAULT_SCAN_ROW_THRESHOLD
+    allowed_schemas: list[str] | None = None
+    blocked_tables: list[str] = Field(default_factory=list)
     pool_min_size: int
     pool_max_size: int
     masked_columns: list[str]
+    pii_value_presets: list[str] = Field(default_factory=list)
+    custom_pii_value_patterns: list[PIIValuePatternConfig] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def populate_v1_1_defaults(self) -> EffectiveConnectionConfig:
+        if self.timeout_ms is None:
+            self.timeout_ms = self.query_timeout_sec * 1000
+        if self.block_full_table_scan is None:
+            self.block_full_table_scan = self.environment == "prod"
+        return self
 
     def resolve_dsn(self) -> str:
         """Read the database DSN lazily from the configured environment variable.
@@ -197,19 +312,99 @@ class KacaSQLConfig(BaseModel):
     defaults: DefaultsConfig = Field(default_factory=DefaultsConfig)
     connections: dict[str, ConnectionConfig] = Field(min_length=1)
 
+    def get_audit_config(self) -> AuditConfig:
+        """Resolve local JSONL audit settings (KACASQL_AUDIT_LOG env overrides YAML path)."""
+        d = self.defaults
+        env_path = os.environ.get("KACASQL_AUDIT_LOG")
+        resolved_path = env_path.strip() if env_path and env_path.strip() else d.audit_log_path
+        return AuditConfig(
+            audit_log_path=resolved_path,
+            redact_sql_literals=d.audit_redact_sql_literals,
+            max_sql_chars=d.audit_max_sql_chars,
+            max_bytes=d.audit_max_bytes,
+        )
+
     def get_effective_connection(self, connection_id: str) -> EffectiveConnectionConfig:
-        """Merge global defaults with a specific connection's overrides."""
+        """Merge global defaults with a specific connection's overrides and v1.1 guardrails."""
         conn = self.connections[connection_id]
         d = self.defaults
+        dg = d.guardrails
+        cg = conn.guardrails
 
-        hard_max_rows = conn.hard_max_rows if conn.hard_max_rows is not None else d.hard_max_rows
+        # Timeout (ms): guardrails.timeout_ms > flat query_timeout_sec > defaults.guardrails > defaults.flat
+        if cg.timeout_ms is not None:
+            timeout_ms = cg.timeout_ms
+        elif conn.query_timeout_sec is not None:
+            timeout_ms = conn.query_timeout_sec * 1000
+        elif dg.timeout_ms is not None:
+            timeout_ms = dg.timeout_ms
+        else:
+            timeout_ms = d.query_timeout_sec * 1000
+        query_timeout_sec = max(1, math.ceil(timeout_ms / 1000))
+
+        # Hard max rows: guardrails.max_rows > guardrails.hard_max_rows > flat hard_max_rows > defaults
+        default_hard = (
+            dg.max_rows
+            if dg.max_rows is not None
+            else (dg.hard_max_rows if dg.hard_max_rows is not None else d.hard_max_rows)
+        )
+        hard_max_rows = (
+            cg.max_rows
+            if cg.max_rows is not None
+            else (
+                cg.hard_max_rows
+                if cg.hard_max_rows is not None
+                else (conn.hard_max_rows if conn.hard_max_rows is not None else default_hard)
+            )
+        )
+
+        # Default max rows
+        base_default_rows = dg.default_max_rows if dg.default_max_rows is not None else d.default_max_rows
+        explicit_conn_default = (
+            cg.default_max_rows if cg.default_max_rows is not None else conn.default_max_rows
+        )
         default_max_rows = (
-            conn.default_max_rows if conn.default_max_rows is not None else min(d.default_max_rows, hard_max_rows)
+            explicit_conn_default
+            if explicit_conn_default is not None
+            else min(base_default_rows, hard_max_rows)
         )
         if default_max_rows > hard_max_rows:
             raise ConfigError(
                 f"Connection '{connection_id}' has default_max_rows ({default_max_rows}) > hard_max_rows ({hard_max_rows})."
             )
+
+        max_cell_chars = (
+            cg.max_cell_chars
+            if cg.max_cell_chars is not None
+            else (
+                conn.max_cell_chars
+                if conn.max_cell_chars is not None
+                else (dg.max_cell_chars if dg.max_cell_chars is not None else d.max_cell_chars)
+            )
+        )
+
+        max_payload_bytes = (
+            cg.max_payload_bytes
+            if cg.max_payload_bytes is not None
+            else (dg.max_payload_bytes if dg.max_payload_bytes is not None else DEFAULT_MAX_PAYLOAD_BYTES)
+        )
+
+        # Environment-aware default for block_full_table_scan: True on prod unless explicitly overridden.
+        if cg.block_full_table_scan is not None:
+            block_full_table_scan = cg.block_full_table_scan
+        elif dg.block_full_table_scan is not None:
+            block_full_table_scan = dg.block_full_table_scan
+        else:
+            block_full_table_scan = conn.environment == "prod"
+
+        scan_row_threshold = (
+            cg.scan_row_threshold
+            if cg.scan_row_threshold is not None
+            else (dg.scan_row_threshold if dg.scan_row_threshold is not None else DEFAULT_SCAN_ROW_THRESHOLD)
+        )
+
+        allowed_schemas = cg.allowed_schemas if cg.allowed_schemas is not None else dg.allowed_schemas
+        blocked_tables = list(dict.fromkeys([*dg.blocked_tables, *cg.blocked_tables]))
 
         pool_min = conn.pool_min_size if conn.pool_min_size is not None else d.pool_min_size
         pool_max = conn.pool_max_size if conn.pool_max_size is not None else d.pool_max_size
@@ -218,8 +413,27 @@ class KacaSQLConfig(BaseModel):
                 f"Connection '{connection_id}' has pool_min_size ({pool_min}) > pool_max_size ({pool_max})."
             )
 
-        # Union of global defaults and connection-specific masked column patterns (preserving order).
-        merged_masked = list(dict.fromkeys([*d.masked_columns, *conn.masked_columns]))
+        # Union of global defaults, guardrails custom_pii_columns, and connection-specific masked columns.
+        merged_masked = list(
+            dict.fromkeys(
+                [
+                    *d.masked_columns,
+                    *dg.custom_pii_columns,
+                    *conn.masked_columns,
+                    *cg.custom_pii_columns,
+                ]
+            )
+        )
+
+        merged_presets = list(dict.fromkeys([*dg.pii_value_presets, *cg.pii_value_presets]))
+
+        # Merge custom value patterns by name (connection overrides default with same name).
+        patterns_by_name: dict[str, PIIValuePatternConfig] = {
+            p.name: p for p in dg.custom_pii_value_patterns
+        }
+        for p in cg.custom_pii_value_patterns:
+            patterns_by_name[p.name] = p
+        merged_value_patterns = list(patterns_by_name.values())
 
         return EffectiveConnectionConfig(
             connection_id=connection_id,
@@ -228,13 +442,21 @@ class KacaSQLConfig(BaseModel):
             environment=conn.environment,
             access_mode=conn.access_mode,
             description=conn.description,
-            query_timeout_sec=conn.query_timeout_sec if conn.query_timeout_sec is not None else d.query_timeout_sec,
+            timeout_ms=timeout_ms,
+            query_timeout_sec=query_timeout_sec,
             default_max_rows=default_max_rows,
             hard_max_rows=hard_max_rows,
-            max_cell_chars=conn.max_cell_chars if conn.max_cell_chars is not None else d.max_cell_chars,
+            max_cell_chars=max_cell_chars,
+            max_payload_bytes=max_payload_bytes,
+            block_full_table_scan=block_full_table_scan,
+            scan_row_threshold=scan_row_threshold,
+            allowed_schemas=list(allowed_schemas) if allowed_schemas is not None else None,
+            blocked_tables=blocked_tables,
             pool_min_size=pool_min,
             pool_max_size=pool_max,
             masked_columns=merged_masked,
+            pii_value_presets=merged_presets,
+            custom_pii_value_patterns=merged_value_patterns,
         )
 
 

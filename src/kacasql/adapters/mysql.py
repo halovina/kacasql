@@ -346,7 +346,7 @@ class MySQLAdapter(BaseDatabaseAdapter):
     async def _read_only_cursor(self) -> AsyncIterator[aiomysql.Cursor]:
         """Acquire a pooled connection and open a strict READ ONLY transaction with timeout."""
         pool = await self._ensure_pool()
-        timeout_ms = int(self.config.query_timeout_sec * 1000)
+        timeout_ms = int(self.config.timeout_ms)
 
         async with pool.acquire() as conn:
             try:

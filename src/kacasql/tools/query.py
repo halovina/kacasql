@@ -1,4 +1,4 @@
-"""Query execution & EXPLAIN MCP tools with 2-layer strict read-only guardrails."""
+"""Query execution & EXPLAIN MCP tools with v1.1 multi-layer strict read-only guardrails."""
 
 from __future__ import annotations
 
@@ -7,10 +7,17 @@ from typing import Any
 
 from mcp.server.mcpserver import MCPServer
 
+from kacasql.core.access_control import AccessPolicy
 from kacasql.core.connection_manager import ConnectionManager
-from kacasql.core.errors import SQLGuardError, format_error_for_llm
-from kacasql.core.formatter import format_rows
+from kacasql.core.errors import (
+    AccessControlError,
+    PlanGuardError,
+    SQLGuardError,
+    format_error_for_llm,
+)
+from kacasql.core.formatter import build_truncation_meta, format_query_rows
 from kacasql.core.logging_utils import audit_log
+from kacasql.core.plan_guard import enforce_explain_plan_guard
 from kacasql.core.sql_guard import validate_read_only_sql
 
 
@@ -23,7 +30,7 @@ def register_query_tools(mcp: MCPServer, manager: ConnectionManager) -> None:
         connection_id: str | None = None,
         max_rows: int | None = None,
     ) -> dict[str, Any]:
-        """Execute a single read-only SELECT query with AST validation, READ ONLY transaction, timeout, row cap, and PII masking.
+        """Execute a single read-only SELECT query with AST validation, access control, EXPLAIN-first guard, READ ONLY transaction, timeout, row/payload caps, and PII masking.
 
         Args:
             sql: A single read-only SELECT / WITH query.
@@ -32,12 +39,28 @@ def register_query_tools(mcp: MCPServer, manager: ConnectionManager) -> None:
         """
         start = time.perf_counter()
         resolved_id: str | None = connection_id
+        dialect = "postgres"
         try:
             resolved_id = manager.resolve_connection_id(connection_id)
             adapter = await manager.get_adapter(resolved_id)
+            dialect = adapter.dialect
+            policy = AccessPolicy.from_config(adapter.config)
 
-            # Layer 1: AST validation
-            validated_sql = validate_read_only_sql(sql, dialect=adapter.dialect)
+            # Layer 1: AST read-only & access control validation
+            validated_sql = validate_read_only_sql(sql, dialect=dialect, access_policy=policy)
+
+            # Layer 1.5: EXPLAIN-first full table scan blocker (default True on prod)
+            if adapter.config.block_full_table_scan:
+                plan_result = await adapter.explain_query(
+                    sql=validated_sql,
+                    analyze=False,
+                    buffers=False,
+                )
+                enforce_explain_plan_guard(
+                    plan_result.plan,
+                    engine=adapter.config.engine,
+                    scan_row_threshold=adapter.config.scan_row_threshold,
+                )
 
             effective_limit = (
                 adapter.config.default_max_rows
@@ -48,11 +71,25 @@ def register_query_tools(mcp: MCPServer, manager: ConnectionManager) -> None:
             # Layer 2: Database READ ONLY transaction + statement_timeout + fetch cap
             raw = await adapter.execute_read_query(sql=validated_sql, max_rows=effective_limit)
 
-            formatted_rows, masked_applied = format_rows(
+            # Layer 3: Column & value PII masking + cell truncation + payload byte budget
+            formatted = format_query_rows(
                 raw.columns,
                 raw.rows,
                 masked_patterns=adapter.config.masked_columns,
                 max_cell_chars=adapter.config.max_cell_chars,
+                max_payload_bytes=adapter.config.max_payload_bytes,
+                pii_value_presets=adapter.config.pii_value_presets,
+                custom_pii_value_patterns=adapter.config.custom_pii_value_patterns,
+            )
+
+            is_truncated = raw.truncated or formatted.truncated_by_payload
+            meta = build_truncation_meta(
+                truncated_by_rows=raw.truncated,
+                truncated_by_payload=formatted.truncated_by_payload,
+                returned_rows=len(formatted.rows),
+                payload_bytes=formatted.payload_bytes,
+                max_rows_applied=effective_limit,
+                max_payload_bytes=adapter.config.max_payload_bytes,
             )
 
             audit_log(
@@ -60,23 +97,51 @@ def register_query_tools(mcp: MCPServer, manager: ConnectionManager) -> None:
                 connection_id=resolved_id,
                 status="ok",
                 duration_ms=(time.perf_counter() - start) * 1000.0,
-                row_count=len(formatted_rows),
+                row_count=len(formatted.rows),
+                raw_sql=sql,
+                dialect=dialect,
+                ast_status="ALLOWED",
+                truncated=is_truncated,
+                truncation_reason=meta["truncation_reason"] if meta else None,
             )
-            return {
+
+            response: dict[str, Any] = {
                 "connection_id": resolved_id,
                 "columns": raw.columns,
-                "rows": formatted_rows,
-                "row_count": len(formatted_rows),
-                "truncated": raw.truncated,
+                "rows": formatted.rows,
+                "row_count": len(formatted.rows),
+                "truncated": is_truncated,
                 "execution_time_ms": raw.execution_time_ms,
-                "masked_columns_applied": masked_applied,
+                "masked_columns_applied": formatted.masked_columns_applied,
             }
-        except SQLGuardError as exc:
+            if formatted.value_pii_redactions > 0:
+                response["value_pii_redactions"] = formatted.value_pii_redactions
+            if meta is not None:
+                response["_meta"] = meta
+            return response
+        except (SQLGuardError, AccessControlError) as exc:
             audit_log(
                 tool="execute_read_query",
                 connection_id=resolved_id,
                 status="blocked",
                 duration_ms=(time.perf_counter() - start) * 1000.0,
+                raw_sql=sql,
+                dialect=dialect,
+                ast_status="BLOCKED",
+                block_reason=exc.message,
+                detail=exc.message,
+            )
+            return format_error_for_llm(exc)
+        except PlanGuardError as exc:
+            audit_log(
+                tool="execute_read_query",
+                connection_id=resolved_id,
+                status="blocked",
+                duration_ms=(time.perf_counter() - start) * 1000.0,
+                raw_sql=sql,
+                dialect=dialect,
+                ast_status="ALLOWED",
+                block_reason=exc.message,
                 detail=exc.message,
             )
             return format_error_for_llm(exc)
@@ -86,6 +151,8 @@ def register_query_tools(mcp: MCPServer, manager: ConnectionManager) -> None:
                 connection_id=resolved_id,
                 status="error",
                 duration_ms=(time.perf_counter() - start) * 1000.0,
+                raw_sql=sql,
+                dialect=dialect,
                 detail=exc.__class__.__name__,
             )
             return format_error_for_llm(exc)
@@ -109,12 +176,15 @@ def register_query_tools(mcp: MCPServer, manager: ConnectionManager) -> None:
         """
         start = time.perf_counter()
         resolved_id: str | None = connection_id
+        dialect = "postgres"
         try:
             resolved_id = manager.resolve_connection_id(connection_id)
             adapter = await manager.get_adapter(resolved_id)
+            dialect = adapter.dialect
+            policy = AccessPolicy.from_config(adapter.config)
 
-            # Layer 1: AST validation
-            validated_sql = validate_read_only_sql(sql, dialect=adapter.dialect)
+            # Layer 1: AST read-only & access control validation
+            validated_sql = validate_read_only_sql(sql, dialect=dialect, access_policy=policy)
 
             # Layer 2: EXPLAIN inside READ ONLY transaction + ROLLBACK
             result = await adapter.explain_query(
@@ -127,16 +197,23 @@ def register_query_tools(mcp: MCPServer, manager: ConnectionManager) -> None:
                 connection_id=resolved_id,
                 status="ok",
                 duration_ms=(time.perf_counter() - start) * 1000.0,
+                raw_sql=sql,
+                dialect=dialect,
+                ast_status="ALLOWED",
             )
             payload = result.model_dump()
             payload["connection_id"] = resolved_id
             return payload
-        except SQLGuardError as exc:
+        except (SQLGuardError, AccessControlError) as exc:
             audit_log(
                 tool="explain_query",
                 connection_id=resolved_id,
                 status="blocked",
                 duration_ms=(time.perf_counter() - start) * 1000.0,
+                raw_sql=sql,
+                dialect=dialect,
+                ast_status="BLOCKED",
+                block_reason=exc.message,
                 detail=exc.message,
             )
             return format_error_for_llm(exc)
@@ -146,6 +223,8 @@ def register_query_tools(mcp: MCPServer, manager: ConnectionManager) -> None:
                 connection_id=resolved_id,
                 status="error",
                 duration_ms=(time.perf_counter() - start) * 1000.0,
+                raw_sql=sql,
+                dialect=dialect,
                 detail=exc.__class__.__name__,
             )
             return format_error_for_llm(exc)

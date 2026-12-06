@@ -1,14 +1,26 @@
-# KacaSQL Multi-Connection Configuration Example
+# KacaSQL Multi-Connection Configuration Example (v1.1+)
 # Copy this file to `connections.yaml` (or point KACASQL_CONFIG to its path)
 # and export the referenced environment variables before starting `kacasql`.
+# Legacy v1.0 flat fields (query_timeout_sec, hard_max_rows, masked_columns) remain supported.
 
 defaults:
-  query_timeout_sec: 15
-  default_max_rows: 50
-  hard_max_rows: 200
-  max_cell_chars: 1000
   pool_min_size: 1
   pool_max_size: 4
+  # Optional local JSONL audit trail (can also be set via KACASQL_AUDIT_LOG env var)
+  # audit_log_path: ~/.kacasql/audit.jsonl
+  audit_redact_sql_literals: true
+  audit_max_sql_chars: 2000
+  audit_max_bytes: 10485760
+  guardrails:
+    timeout_ms: 15000
+    default_max_rows: 50
+    max_rows: 200
+    max_cell_chars: 1000
+    max_payload_bytes: 51200
+    scan_row_threshold: 100000
+    pii_value_presets:
+      - "credit_card"
+      - "jwt"
   masked_columns:
     - "*password*"
     - "*secret*"
@@ -37,7 +49,8 @@ connections:
     dsn_env: STAGING_PG_DSN
     environment: staging
     access_mode: read_only
-    query_timeout_sec: 10
+    guardrails:
+      timeout_ms: 10000
     description: "Staging database for integration debugging"
 
   prod_replica_pg:
@@ -45,9 +58,30 @@ connections:
     dsn_env: PROD_REPLICA_PG_DSN
     environment: prod
     access_mode: read_only
-    query_timeout_sec: 8
-    hard_max_rows: 100
-    masked_columns:
-      - "email"
-      - "phone*"
-    description: "Production read-replica (strict read-only & PII masked)"
+    description: "Production read-replica (strict read-only, EXPLAIN-first & PII masked)"
+    guardrails:
+      timeout_ms: 5000
+      max_rows: 100
+      max_payload_bytes: 51200
+      block_full_table_scan: true   # defaults to true automatically for environment: prod
+      scan_row_threshold: 100000
+      allowed_schemas:
+        - "public"
+        - "analytics"
+      blocked_tables:
+        - "audit_logs"
+        - "billing_tokens"
+        - "private.*"
+      custom_pii_columns:
+        - "email"
+        - "phone*"
+        - "npwp"
+        - "mother_maiden_name"
+      pii_value_presets:
+        - "credit_card"
+        - "jwt"
+        - "id_nik"
+        - "id_npwp"
+      custom_pii_value_patterns:
+        - name: "internal_api_key"
+          pattern: "kaca_live_[A-Za-z0-9]{24,}"

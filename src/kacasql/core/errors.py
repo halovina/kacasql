@@ -114,6 +114,34 @@ class SQLGuardError(KacaSQLError):
     error_type = "sql_guard_rejected"
 
 
+class AccessControlError(KacaSQLError):
+    """Raised when a query or tool accesses a disallowed schema or blocked table."""
+
+    error_type = "access_control_rejected"
+
+
+class PlanGuardError(KacaSQLError):
+    """Raised when pre-flight EXPLAIN detects a full table scan exceeding threshold."""
+
+    error_type = "plan_guard_rejected"
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        hint: str | None = None,
+        offending_scans: list[dict[str, Any]] | None = None,
+    ) -> None:
+        super().__init__(message, hint=hint)
+        self.offending_scans = offending_scans or []
+
+    def to_dict(self) -> dict[str, Any]:
+        payload = super().to_dict()
+        if self.offending_scans:
+            payload["offending_scans"] = self.offending_scans
+        return payload
+
+
 class QueryTimeoutError(KacaSQLError):
     """Raised when a query exceeds the configured statement timeout."""
 

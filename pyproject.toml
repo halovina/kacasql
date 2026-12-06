@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "kacasql"
-version = "1.0.1"
+version = "1.1.0"
 description = "Strict read-only, multi-connection MCP server for PostgreSQL and MySQL built for backend developers."
 readme = "README.md"
 license = { text = "MIT" }
@@ -59,6 +59,7 @@ include = [
     "tests",
     "config/connections.example.yaml",
     "README.md",
+    "CHANGELOG.md",
     "LICENSE",
     "SECURITY.md",
     "pyproject.toml",

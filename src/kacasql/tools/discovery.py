@@ -7,8 +7,9 @@ from typing import Any
 
 from mcp.server.mcpserver import MCPServer
 
+from kacasql.core.access_control import AccessPolicy
 from kacasql.core.connection_manager import ConnectionManager
-from kacasql.core.errors import format_error_for_llm
+from kacasql.core.errors import AccessControlError, format_error_for_llm
 from kacasql.core.logging_utils import audit_log
 
 
@@ -59,7 +60,10 @@ def register_discovery_tools(mcp: MCPServer, manager: ConnectionManager) -> None
         try:
             resolved_id = manager.resolve_connection_id(connection_id)
             adapter = await manager.get_adapter(resolved_id)
-            schemas = await adapter.list_schemas(include_system=include_system)
+            policy = AccessPolicy.from_config(adapter.config)
+            schemas = policy.filter_schemas(
+                await adapter.list_schemas(include_system=include_system)
+            )
             audit_log(
                 tool="list_schemas",
                 connection_id=resolved_id,
@@ -100,7 +104,13 @@ def register_discovery_tools(mcp: MCPServer, manager: ConnectionManager) -> None
         try:
             resolved_id = manager.resolve_connection_id(connection_id)
             adapter = await manager.get_adapter(resolved_id)
-            tables = await adapter.list_tables(schema=schema, include_views=include_views)
+            policy = AccessPolicy.from_config(adapter.config)
+            if adapter.config.engine == "postgres" or schema != "public":
+                policy.check_schema_access(schema)
+            raw_tables = await adapter.list_tables(schema=schema, include_views=include_views)
+            if raw_tables:
+                policy.check_schema_access(raw_tables[0].schema_name)
+            tables = policy.filter_tables(raw_tables)
             audit_log(
                 tool="list_tables",
                 connection_id=resolved_id,
@@ -114,6 +124,16 @@ def register_discovery_tools(mcp: MCPServer, manager: ConnectionManager) -> None
                 "tables": [t.model_dump() for t in tables],
                 "count": len(tables),
             }
+        except AccessControlError as exc:
+            audit_log(
+                tool="list_tables",
+                connection_id=resolved_id,
+                status="blocked",
+                duration_ms=(time.perf_counter() - start) * 1000.0,
+                block_reason=exc.message,
+                detail=exc.message,
+            )
+            return format_error_for_llm(exc)
         except Exception as exc:
             audit_log(
                 tool="list_tables",
@@ -155,11 +175,15 @@ def register_discovery_tools(mcp: MCPServer, manager: ConnectionManager) -> None
             safe_limit = max(1, min(int(limit), 100))
             resolved_id = manager.resolve_connection_id(connection_id)
             adapter = await manager.get_adapter(resolved_id)
-            matches = await adapter.search_schema(
+            policy = AccessPolicy.from_config(adapter.config)
+            if schema is not None:
+                policy.check_schema_access(schema)
+            raw_matches = await adapter.search_schema(
                 query=query.strip(),
                 schema=schema,
                 limit=safe_limit,
             )
+            matches = policy.filter_search_matches(raw_matches)
             audit_log(
                 tool="search_schema",
                 connection_id=resolved_id,
@@ -173,6 +197,16 @@ def register_discovery_tools(mcp: MCPServer, manager: ConnectionManager) -> None
                 "matches": [m.model_dump() for m in matches],
                 "count": len(matches),
             }
+        except AccessControlError as exc:
+            audit_log(
+                tool="search_schema",
+                connection_id=resolved_id,
+                status="blocked",
+                duration_ms=(time.perf_counter() - start) * 1000.0,
+                block_reason=exc.message,
+                detail=exc.message,
+            )
+            return format_error_for_llm(exc)
         except Exception as exc:
             audit_log(
                 tool="search_schema",

@@ -6,6 +6,8 @@ import argparse
 import logging
 import sys
 
+from kacasql import __version__
+from kacasql.core.audit import configure_audit_writer
 from kacasql.core.config import load_config
 from kacasql.core.connection_manager import ConnectionManager
 from kacasql.core.errors import ConfigError
@@ -16,7 +18,12 @@ from kacasql.server import create_server
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="kacasql",
-        description="KacaSQL — Strict read-only, multi-connection MCP server for PostgreSQL.",
+        description="KacaSQL — Strict read-only, multi-connection MCP server for PostgreSQL and MySQL.",
+    )
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"%(prog)s {__version__}",
     )
     parser.add_argument(
         "--config",
@@ -44,6 +51,9 @@ def main(argv: list[str] | None = None) -> None:
         if exc.hint:
             logger.error("Hint: %s", exc.hint)
         sys.exit(1)
+
+    audit_cfg = config.get_audit_config()
+    configure_audit_writer(audit_cfg)
 
     manager = ConnectionManager(config)
     mcp = create_server(manager)

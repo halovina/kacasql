@@ -241,7 +241,6 @@ docker compose -f docker/docker-compose.yml down
 
 ## Roadmap
 
-See [docs/kacasql_technical_roadmap_v1_1_v1_3.md](./docs/kacasql_technical_roadmap_v1_1_v1_3.md) for the full technical roadmap.
 
 - **`v1.0` (Done)**: PostgreSQL & MySQL adapters, 2-layer strict read-only guardrails, multi-connection YAML, backend developer toolset, and credential-safe DSN handling.
 - **`v1.1` (Done)**: Production guardrails (`guardrails:` YAML block, `timeout_ms`, `max_payload_bytes` + `_meta` hints, `allowed_schemas` & `blocked_tables`, column + value-level PII redaction, environment- & limit-aware `EXPLAIN`-first full-scan blocker, and privacy-first local JSONL audit trail).

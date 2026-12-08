@@ -8,6 +8,48 @@ from typing import Any
 from pydantic import BaseModel, Field
 
 from kacasql.core.config import EffectiveConnectionConfig
+from kacasql.core.errors import DatabaseExecutionError
+
+MAX_SAMPLE_COLUMNS = 50
+
+
+def resolve_requested_columns(
+    requested: list[str],
+    available: list[str],
+    table_label: str,
+) -> list[str]:
+    """Map user-requested column names onto real catalog column names (case-insensitive, deduped).
+
+    Raises a `DatabaseExecutionError` with an LLM-friendly hint for unknown columns so the
+    adapter never interpolates arbitrary identifiers that do not exist in the catalog.
+    """
+    cleaned = [c.strip() for c in requested if isinstance(c, str) and c.strip()]
+    if len(cleaned) > MAX_SAMPLE_COLUMNS:
+        raise DatabaseExecutionError(
+            f"Too many columns requested ({len(cleaned)}); maximum is {MAX_SAMPLE_COLUMNS}.",
+            hint="Request only the columns you need to understand the data format.",
+        )
+    exact = {c: c for c in available}
+    lowered: dict[str, str] = {}
+    for c in available:
+        lowered.setdefault(c.lower(), c)
+
+    resolved: list[str] = []
+    unknown: list[str] = []
+    for name in cleaned:
+        real = exact.get(name) or lowered.get(name.lower())
+        if real is None:
+            unknown.append(name)
+        elif real not in resolved:
+            resolved.append(real)
+
+    if unknown:
+        preview = ", ".join(available[:30]) + (" ..." if len(available) > 30 else "")
+        raise DatabaseExecutionError(
+            f"Unknown column(s) for '{table_label}': {', '.join(unknown)}.",
+            hint=f"Available columns: {preview}. Omit `columns` to sample all columns.",
+        )
+    return resolved
 
 
 class SchemaInfo(BaseModel):
@@ -41,6 +83,7 @@ class ColumnInfo(BaseModel):
     default: str | None = None
     is_primary_key: bool = False
     comment: str | None = None
+    enum_values: list[str] | None = None
 
 
 class IndexInfo(BaseModel):
@@ -98,6 +141,14 @@ class RawQueryResult(BaseModel):
     rows: list[list[Any]] = Field(default_factory=list)
     truncated: bool = False
     execution_time_ms: float = 0.0
+
+
+class SampleResult(RawQueryResult):
+    """Raw sampled rows plus the sampling strategy that produced them (v1.2)."""
+
+    schema_name: str
+    table: str
+    sampling_method: str  # e.g. "tablesample_system" | "limit"
 
 
 class ExplainResult(BaseModel):
@@ -176,6 +227,52 @@ class BaseDatabaseAdapter(ABC):
         limit: int = 5,
     ) -> RawQueryResult:
         """Fetch a small sample of rows from a table."""
+
+    async def sample_rows(
+        self,
+        *,
+        table: str,
+        schema: str = "public",
+        columns: list[str] | None = None,
+        limit: int = 5,
+    ) -> SampleResult:
+        """Fetch a small, fast sample of rows (optionally projecting `columns`) — v1.2.
+
+        Engine adapters override this with fast sampling (e.g. PostgreSQL `TABLESAMPLE`) and
+        catalog-validated column projection. This default keeps pre-v1.2 custom adapters working
+        by delegating to `get_table_sample` and projecting columns client-side.
+        """
+        raw = await self.get_table_sample(table=table, schema=schema, limit=limit)
+        out_columns = list(raw.columns)
+        out_rows = [list(r) for r in raw.rows]
+        if columns:
+            resolved = resolve_requested_columns(columns, out_columns, f"{schema}.{table}")
+            idx = [out_columns.index(c) for c in resolved]
+            out_columns = resolved
+            out_rows = [[r[i] for i in idx] for r in out_rows]
+        return SampleResult(
+            schema_name=schema,
+            table=table,
+            sampling_method="limit",
+            columns=out_columns,
+            rows=out_rows,
+            truncated=raw.truncated,
+            execution_time_ms=raw.execution_time_ms,
+        )
+
+    async def get_relation_row_estimates(
+        self,
+        relations: list[str],
+        *,
+        schemas: list[str] | None = None,
+    ) -> dict[str, int]:
+        """Return `{lower_relation_name: estimated_total_rows}` from catalog statistics.
+
+        Used by the EXPLAIN-first guard to know how many rows a full scan READS. Unqualified names
+        resolve through the session's search path; `schemas` adds explicitly referenced schemas.
+        The default returns `{}` (guard falls back to plan estimates), keeping custom adapters working.
+        """
+        return {}
 
     @abstractmethod
     async def execute_read_query(self, *, sql: str, max_rows: int = 50) -> RawQueryResult:

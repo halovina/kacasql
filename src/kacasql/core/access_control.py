@@ -113,6 +113,21 @@ class AccessPolicy:
                 hint="This table is restricted by `blocked_tables` policy. Query another permitted table.",
             )
 
+    def precheck_table_access(self, table: str, *, schema: str, engine: str) -> None:
+        """Enforce table/schema access BEFORE hitting the DB.
+
+        Handles MySQL's default `schema='public'` fallback (resolved by the adapter to the active
+        database): only the table blocklist is checked up-front there, and callers must re-check
+        with the adapter-resolved schema afterwards via `check_table_access`.
+        """
+        if engine == "postgres" or schema != "public":
+            self.check_table_access(table, schema=schema)
+        elif self.is_table_blocked(table, schema=None):
+            raise AccessControlError(
+                f"Access to table '{table}' is blocked by connection guardrails.",
+                hint="This table is restricted by `blocked_tables` policy. Inspect another permitted table.",
+            )
+
     def filter_schemas(self, schemas: Sequence[SchemaInfo]) -> list[SchemaInfo]:
         if self.allowed_schemas is None:
             return list(schemas)

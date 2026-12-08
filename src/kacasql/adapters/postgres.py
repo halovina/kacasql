@@ -28,10 +28,12 @@ from kacasql.adapters.base import (
     RawQueryResult,
     RelationshipInfo,
     SchemaInfo,
+    SampleResult,
     SchemaSearchMatch,
     TableDetail,
     TableInfo,
 )
+from kacasql.adapters.base import resolve_requested_columns as _resolve_requested_columns
 from kacasql.core.config import EffectiveConnectionConfig, has_valid_uri_host_ports
 from kacasql.core.errors import (
     ConfigError,
@@ -46,6 +48,8 @@ from kacasql.core.logging_utils import configure_driver_logging
 logger = logging.getLogger("kacasql.adapters.postgres")
 
 _INVALID_PERCENT_RE = re.compile(r"%(?![0-9A-Fa-f]{2})")
+# Below this estimated row count, TABLESAMPLE SYSTEM (1) frequently returns 0 rows; use LIMIT.
+_TABLESAMPLE_MIN_ROWS = 10_000
 
 
 def _validate_postgres_dsn(dsn: str, *, connection_id: str, dsn_env: str) -> None:
@@ -547,10 +551,20 @@ class PostgresAdapter(BaseDatabaseAdapter):
                         ),
                         FALSE
                     ) AS is_primary_key,
-                    col_description(a.attrelid, a.attnum) AS comment
+                    col_description(a.attrelid, a.attnum) AS comment,
+                    CASE
+                        WHEN t.typtype = 'e' THEN ARRAY(
+                            SELECT e.enumlabel::text
+                            FROM pg_catalog.pg_enum e
+                            WHERE e.enumtypid = t.oid
+                            ORDER BY e.enumsortorder
+                        )
+                        ELSE NULL
+                    END AS enum_values
                 FROM pg_catalog.pg_attribute a
                 LEFT JOIN pg_catalog.pg_attrdef ad
                     ON ad.adrelid = a.attrelid AND ad.adnum = a.attnum
+                LEFT JOIN pg_catalog.pg_type t ON t.oid = a.atttypid
                 WHERE a.attrelid = %s
                   AND a.attnum > 0
                   AND NOT a.attisdropped
@@ -567,6 +581,7 @@ class PostgresAdapter(BaseDatabaseAdapter):
                     default=r[3],
                     is_primary_key=bool(r[4]),
                     comment=r[5],
+                    enum_values=list(r[6]) if r[6] is not None else None,
                 )
                 for r in col_rows
             ]
@@ -798,6 +813,113 @@ class PostgresAdapter(BaseDatabaseAdapter):
             truncated=False,
             execution_time_ms=round(elapsed_ms, 2),
         )
+
+    async def sample_rows(
+        self,
+        *,
+        table: str,
+        schema: str = "public",
+        columns: list[str] | None = None,
+        limit: int = 5,
+    ) -> SampleResult:
+        safe_limit = max(1, min(int(limit), 20))
+        start = time.perf_counter()
+        async with self._read_only_cursor() as cur:
+            await cur.execute(
+                """
+                SELECT c.oid, c.relkind, c.reltuples::bigint
+                FROM pg_catalog.pg_class c
+                JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                WHERE n.nspname = %s AND c.relname = %s AND c.relkind IN ('r', 'p', 'v', 'm')
+                """,
+                (schema, table),
+            )
+            meta = await cur.fetchone()
+            if meta is None:
+                raise DatabaseExecutionError(
+                    f"Table or view '{schema}.{table}' does not exist.",
+                    hint=f"Call `list_tables(schema='{schema}')` or `search_schema(query='{table}')` to find the exact name.",
+                )
+            table_oid, relkind, reltuples = meta
+
+            projection: pg_sql.Composable = pg_sql.SQL("*")
+            if columns:
+                await cur.execute(
+                    """
+                    SELECT a.attname
+                    FROM pg_catalog.pg_attribute a
+                    WHERE a.attrelid = %s AND a.attnum > 0 AND NOT a.attisdropped
+                    ORDER BY a.attnum
+                    """,
+                    (table_oid,),
+                )
+                available = [str(r[0]) for r in await cur.fetchall()]
+                resolved = _resolve_requested_columns(columns, available, f"{schema}.{table}")
+                projection = pg_sql.SQL(", ").join(pg_sql.Identifier(c) for c in resolved)
+
+            target = pg_sql.SQL("{}.{}").format(pg_sql.Identifier(schema), pg_sql.Identifier(table))
+            fetched: list[Any] = []
+            method = "limit"
+            # TABLESAMPLE SYSTEM is page-level (fast, random-ish) but only valid on physical
+            # relations and pointless on tiny tables where 1% of pages may yield zero rows.
+            if relkind in ("r", "p", "m") and reltuples is not None and int(reltuples) >= _TABLESAMPLE_MIN_ROWS:
+                await cur.execute(
+                    pg_sql.SQL("SELECT {} FROM {} TABLESAMPLE SYSTEM (1) LIMIT {}").format(
+                        projection, target, pg_sql.Literal(safe_limit)
+                    )
+                )
+                col_names = [desc.name for desc in (cur.description or [])]
+                fetched = list(await cur.fetchall())
+                method = "tablesample_system"
+            if len(fetched) < safe_limit:
+                await cur.execute(
+                    pg_sql.SQL("SELECT {} FROM {} LIMIT {}").format(
+                        projection, target, pg_sql.Literal(safe_limit)
+                    )
+                )
+                col_names = [desc.name for desc in (cur.description or [])]
+                fetched = list(await cur.fetchall())
+                method = "limit"
+
+        elapsed_ms = (time.perf_counter() - start) * 1000.0
+        return SampleResult(
+            schema_name=schema,
+            table=table,
+            sampling_method=method,
+            columns=col_names,
+            rows=[list(r) for r in fetched],
+            truncated=False,
+            execution_time_ms=round(elapsed_ms, 2),
+        )
+
+    async def get_relation_row_estimates(
+        self,
+        relations: list[str],
+        *,
+        schemas: list[str] | None = None,
+    ) -> dict[str, int]:
+        names = sorted({r for r in relations if r})
+        if not names:
+            return {}
+        async with self._read_only_cursor() as cur:
+            # Only relations the query can actually resolve: visible on the search path or living in
+            # a schema the SQL references explicitly. Same-named tables elsewhere are ignored.
+            # reltuples is -1 for never-analyzed tables (PG14+): treated as unknown.
+            await cur.execute(
+                """
+                SELECT c.relname, MAX(c.reltuples)::bigint
+                FROM pg_catalog.pg_class c
+                JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                WHERE c.relname = ANY(%s)
+                  AND c.relkind IN ('r', 'p', 'm')
+                  AND (pg_catalog.pg_table_is_visible(c.oid) OR n.nspname = ANY(%s))
+                  AND c.reltuples >= 0
+                GROUP BY c.relname
+                """,
+                (names, list(schemas or [])),
+            )
+            rows = await cur.fetchall()
+        return {str(r[0]).lower(): int(r[1]) for r in rows if r[1] is not None}
 
     async def execute_read_query(self, *, sql: str, max_rows: int = 50) -> RawQueryResult:
         effective_max = max(1, min(int(max_rows), self.config.hard_max_rows))

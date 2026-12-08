@@ -38,7 +38,11 @@ from kacasql.core.config import (
 from kacasql.core.connection_manager import ConnectionManager
 from kacasql.core.errors import AccessControlError, ConfigError, PlanGuardError
 from kacasql.core.formatter import build_truncation_meta, format_query_rows
-from kacasql.core.plan_guard import enforce_explain_plan_guard, inspect_explain_plan
+from kacasql.core.plan_guard import (
+    enforce_explain_plan_guard,
+    inspect_explain_plan,
+    pg_seq_scan_relations,
+)
 from kacasql.core.sql_guard import validate_read_only_sql
 from kacasql.server import create_server
 
@@ -440,6 +444,77 @@ def test_plan_guard_postgres_seq_scan_parallel_and_limit_aware() -> None:
     assert len(inspect_explain_plan(pg_limit_sort_plan, engine="postgres", scan_row_threshold=100_000)) == 1
 
 
+def test_plan_guard_postgres_uses_scanned_rows_not_post_filter_rows() -> None:
+    # Selective filter: the Seq Scan READS 200k rows but only ~40k survive the Filter.
+    selective = [{"Plan": {"Node Type": "Seq Scan", "Relation Name": "user_events", "Plan Rows": 40_000,
+                           "Filter": "((event_type)::text = 'checkout'::text)"}}]
+
+    # v1.1 behavior is unchanged when no catalog estimates are supplied.
+    assert inspect_explain_plan(selective, engine="postgres", scan_row_threshold=100_000) == []
+
+    findings = inspect_explain_plan(
+        selective, engine="postgres", scan_row_threshold=100_000, relation_rows={"USER_EVENTS": 200_000}
+    )
+    assert len(findings) == 1
+    scan = findings[0].to_dict()
+    assert scan["estimated_rows"] == 200_000
+    assert scan["estimated_output_rows"] == 40_000
+    assert scan["filter"] == "((event_type)::text = 'checkout'::text)"
+
+    with pytest.raises(PlanGuardError) as exc:
+        enforce_explain_plan_guard(
+            selective, engine="postgres", scan_row_threshold=100_000, relation_rows={"user_events": 200_000}
+        )
+    assert "~200,000 rows" in exc.value.message
+    assert exc.value.offending_scans[0]["estimated_output_rows"] == 40_000
+
+    # Small tables, unknown (-1/0) statistics and unrelated relations never block.
+    for rows in ({"user_events": 5_000}, {"user_events": -1}, {"user_events": 0}, {"orders": 9_999_999}):
+        assert inspect_explain_plan(
+            selective, engine="postgres", scan_row_threshold=100_000, relation_rows=rows
+        ) == [], rows
+
+    # Limit-aware exception still applies to unfiltered peeks on huge tables.
+    peek = [{"Plan": {"Node Type": "Limit", "Plan Rows": 5, "Plans": [
+        {"Node Type": "Seq Scan", "Relation Name": "user_events", "Plan Rows": 200_000}]}}]
+    assert inspect_explain_plan(
+        peek, engine="postgres", scan_row_threshold=100_000, relation_rows={"user_events": 200_000}
+    ) == []
+
+    # v1.2: a filtered scan under a small LIMIT is exempt when the rows read before the LIMIT is
+    # satisfied (limit / selectivity = 5 * 200k / 40k = 25) stay under the threshold.
+    filtered_peek = [{"Plan": {"Node Type": "Limit", "Plan Rows": 5, "Plans": [
+        {"Node Type": "Seq Scan", "Relation Name": "user_events", "Plan Rows": 40_000,
+         "Filter": "(event_type = 'checkout')"}]}}]
+    assert inspect_explain_plan(
+        filtered_peek, engine="postgres", scan_row_threshold=100_000, relation_rows={"user_events": 200_000}
+    ) == []
+    # ...but without catalog estimates the selectivity is unknown: not exempt (v1.1 behaviour).
+    assert len(inspect_explain_plan(
+        filtered_peek, engine="postgres", scan_row_threshold=30_000, relation_rows=None
+    )) == 1
+
+    # MySQL ignores relation_rows (its plans already report rows examined per scan).
+    mysql_ref = {"query_block": {"table": {"table_name": "user_events", "access_type": "ref",
+                                           "rows_examined_per_scan": 3}}}
+    assert inspect_explain_plan(
+        mysql_ref, engine="mysql", scan_row_threshold=100_000, relation_rows={"user_events": 200_000}
+    ) == []
+
+
+def test_pg_seq_scan_relations_collects_distinct_scanned_tables() -> None:
+    plan = [{"Plan": {"Node Type": "Hash Join", "Plans": [
+        {"Node Type": "Seq Scan", "Relation Name": "orders"},
+        {"Node Type": "Hash", "Plans": [
+            {"Node Type": "Seq Scan", "Relation Name": "users"},
+            {"Node Type": "Index Scan", "Relation Name": "products"},
+            {"Node Type": "Seq Scan", "Relation Name": "orders"},
+        ]},
+    ]}}]
+    assert pg_seq_scan_relations(plan) == ["orders", "users"]
+    assert pg_seq_scan_relations(None) == []
+
+
 def test_plan_guard_mysql_all_and_index_scans() -> None:
     mysql_all_plan = {
         "query_block": {
@@ -480,7 +555,12 @@ def test_redact_sql_literals_and_local_jsonl_audit_writer(tmp_path: Path) -> Non
     )
     assert "3201123456789012" not in redacted
     assert "25" not in redacted
-    assert "%s" in redacted or "?" in redacted
+    assert redacted == "SELECT id, email FROM users WHERE nik = ? AND age > ? LIMIT ?"
+    # Same template (and therefore same sql_hash) regardless of engine dialect.
+    assert redact_sql_literals(
+        "SELECT id, email FROM users WHERE nik = '3201123456789012' AND age > 25 LIMIT 10",
+        dialect="mysql",
+    ) == redacted
 
     # Malformed SQL fallback still strips string literals & long numbers
     malformed = redact_sql_literals("SELECT * FROM ??? WHERE secret = 'my_super_secret' AND pin = 123456")
@@ -554,7 +634,14 @@ class _FakeAdapter(BaseDatabaseAdapter):
         return ExplainResult(plan=self._explain_plan, execution_time_ms=1.1, warnings=[])
 
     async def get_overview(self) -> DatabaseOverview:
-        return DatabaseOverview(version="PostgreSQL 16", schemas=["public", "private"])
+        return DatabaseOverview(
+            connection_id=self.config.connection_id,
+            engine="postgres",
+            version="PostgreSQL 16",
+            database_name="app",
+            timezone="UTC",
+            schemas=[SchemaInfo(name="public"), SchemaInfo(name="private")],
+        )
 
 
 @pytest.mark.asyncio
@@ -641,3 +728,120 @@ async def test_mcp_tools_enforce_v1_1_guardrails_end_to_end(tmp_path: Path) -> N
         assert query_entries[1]["ast_status"] == "ALLOWED"
     finally:
         configure_audit_writer(None)
+
+
+def _filtered_limit_plan(limit: int, matched: int) -> list[dict[str, Any]]:
+    return [{"Plan": {"Node Type": "Limit", "Plan Rows": limit, "Plans": [
+        {"Node Type": "Seq Scan", "Relation Name": "user_events", "Plan Rows": matched,
+         "Filter": "(event_type = 'x')"}]}}]
+
+
+@pytest.mark.parametrize(
+    ("limit", "matched", "allowed"),
+    [
+        (5, 40_000, True),       # reads ~25 rows
+        (50, 40_000, True),      # reads ~250 rows
+        (5, 5, False),           # rare value: ~all 200k rows read before 5 matches
+        (5, 0, False),           # planner expects no match: whole table read
+        (30_000, 40_000, False), # reads ~150k rows > threshold
+    ],
+)
+def test_filtered_limit_exemption_uses_selectivity(limit: int, matched: int, allowed: bool) -> None:
+    found = inspect_explain_plan(
+        _filtered_limit_plan(limit, matched),
+        engine="postgres",
+        scan_row_threshold=100_000,
+        relation_rows={"user_events": 200_000},
+    )
+    assert (found == []) is allowed
+
+
+def test_filtered_limit_exemption_requires_limit_to_cut_the_scan_short() -> None:
+    """Real PG 16 plan for a rare value: Limit/Gather `Plan Rows` = 1 = min(LIMIT 5, expected matches)."""
+    rare_parallel = [{"Plan": {"Node Type": "Limit", "Plan Rows": 1, "Plans": [
+        {"Node Type": "Gather", "Plan Rows": 1, "Workers Planned": 2, "Plans": [
+            {"Node Type": "Seq Scan", "Parallel Aware": True, "Relation Name": "user_events",
+             "Plan Rows": 1, "Filter": "((event_type)::text = 'refund'::text)"}]}]}}]
+    found = inspect_explain_plan(
+        rare_parallel, engine="postgres", scan_row_threshold=100_000, relation_rows={"user_events": 200_000}
+    )
+    assert [f.estimated_rows for f in found] == [200_000]
+
+
+def test_filtered_limit_exemption_does_not_cross_blocking_operators() -> None:
+    sorted_plan = [{"Plan": {"Node Type": "Limit", "Plan Rows": 5, "Plans": [
+        {"Node Type": "Sort", "Plan Rows": 40_000, "Plans": [
+            {"Node Type": "Seq Scan", "Relation Name": "user_events", "Plan Rows": 40_000,
+             "Filter": "(event_type = 'x')"}]}]}}]
+    assert len(inspect_explain_plan(
+        sorted_plan, engine="postgres", scan_row_threshold=100_000, relation_rows={"user_events": 200_000}
+    )) == 1
+
+
+def test_build_plan_guard_warning_mirrors_block_detection() -> None:
+    from kacasql.core.plan_guard import build_plan_guard_warning
+
+    rare = _filtered_limit_plan(5, 5)
+    warning = build_plan_guard_warning(
+        rare, engine="postgres", scan_row_threshold=100_000, relation_rows={"user_events": 200_000}
+    )
+    assert warning is not None
+    assert "would be blocked in `block` mode" in warning["message"]
+    assert warning["offending_scans"][0]["table"] == "user_events"
+    assert warning["offending_scans"][0]["estimated_rows"] == 200_000
+    assert "describe_table" in warning["hint"]
+    with pytest.raises(PlanGuardError) as exc:
+        enforce_explain_plan_guard(
+            rare, engine="postgres", scan_row_threshold=100_000, relation_rows={"user_events": 200_000}
+        )
+    assert exc.value.offending_scans == warning["offending_scans"]
+
+    assert build_plan_guard_warning(
+        _filtered_limit_plan(5, 40_000), engine="postgres", scan_row_threshold=100_000,
+        relation_rows={"user_events": 200_000},
+    ) is None
+
+
+def _mode_cfg(conn_guardrails: dict[str, Any] | None = None, *, environment: str = "prod",
+              default_guardrails: dict[str, Any] | None = None) -> KacaSQLConfig:
+    conn: dict[str, Any] = {"engine": "postgres", "dsn_env": "X_DSN", "environment": environment}
+    if conn_guardrails is not None:
+        conn["guardrails"] = conn_guardrails
+    defaults: dict[str, Any] = {}
+    if default_guardrails is not None:
+        defaults["guardrails"] = default_guardrails
+    return KacaSQLConfig.model_validate({"defaults": defaults, "connections": {"db": conn}})
+
+
+@pytest.mark.parametrize(
+    ("environment", "conn_guardrails", "default_guardrails", "mode"),
+    [
+        ("prod", None, None, "block"),
+        ("staging", None, None, "off"),
+        ("local", None, None, "off"),
+        ("prod", {"block_full_table_scan": False}, None, "off"),      # legacy bool still works
+        ("local", {"block_full_table_scan": True}, None, "block"),
+        ("prod", {"full_scan_guard_mode": "warn"}, None, "warn"),
+        ("local", {"full_scan_guard_mode": "warn"}, None, "warn"),
+        ("prod", None, {"full_scan_guard_mode": "warn"}, "warn"),     # defaults level
+        ("prod", None, {"block_full_table_scan": False}, "off"),
+        ("prod", {"full_scan_guard_mode": "block"}, {"full_scan_guard_mode": "off"}, "block"),  # conn wins
+        ("prod", {"block_full_table_scan": True}, {"full_scan_guard_mode": "warn"}, "block"),
+    ],
+)
+def test_full_scan_guard_mode_resolution(
+    environment: str, conn_guardrails: Any, default_guardrails: Any, mode: str
+) -> None:
+    eff = _mode_cfg(conn_guardrails, environment=environment,
+                    default_guardrails=default_guardrails).get_effective_connection("db")
+    assert eff.full_scan_guard_mode == mode
+    assert eff.block_full_table_scan is (mode == "block")  # legacy field kept in sync
+
+
+def test_full_scan_guard_mode_rejects_conflicting_and_invalid_values() -> None:
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError, match="full_scan_guard_mode"):
+        _mode_cfg({"full_scan_guard_mode": "warn", "block_full_table_scan": True})
+    with pytest.raises(ValidationError):
+        _mode_cfg({"full_scan_guard_mode": "audit"})

@@ -8,6 +8,7 @@ from typing import Any
 from mcp.server.mcpserver import MCPServer
 
 from kacasql.core.access_control import AccessPolicy
+from kacasql.core.annotations import get_table_annotation
 from kacasql.core.connection_manager import ConnectionManager
 from kacasql.core.errors import AccessControlError, format_error_for_llm
 from kacasql.core.logging_utils import audit_log
@@ -118,10 +119,19 @@ def register_discovery_tools(mcp: MCPServer, manager: ConnectionManager) -> None
                 duration_ms=(time.perf_counter() - start) * 1000.0,
                 row_count=len(tables),
             )
+            table_payloads = [t.model_dump() for t in tables]
+            annotations = adapter.config.annotations
+            if not annotations.is_empty:
+                for item in table_payloads:
+                    note = get_table_annotation(
+                        annotations, table=item["name"], schema=item["schema_name"]
+                    )
+                    if note:
+                        item["annotation"] = note
             return {
                 "connection_id": resolved_id,
                 "schema": schema,
-                "tables": [t.model_dump() for t in tables],
+                "tables": table_payloads,
                 "count": len(tables),
             }
         except AccessControlError as exc:

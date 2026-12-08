@@ -114,6 +114,66 @@ DEFAULT_SCAN_ROW_THRESHOLD = 100_000
 DEFAULT_AUDIT_MAX_SQL_CHARS = 2_000
 DEFAULT_AUDIT_MAX_BYTES = 10_485_760  # 10 MB
 
+MAX_ANNOTATION_CHARS = 2_000
+MAX_ANNOTATION_ENTRIES = 2_000
+# Identifier segment allowed in annotation keys (letters, digits, `_`, `$`, `-`).
+_ANNOTATION_SEGMENT_RE = re.compile(r"^[A-Za-z0-9_$\-]+$")
+
+
+def _normalize_annotation_map(
+    raw: dict[str, str],
+    *,
+    kind: str,
+    min_parts: int,
+    max_parts: int,
+) -> dict[str, str]:
+    """Validate and lower-case annotation keys (`table`/`schema.table` or `table.column`/`schema.table.column`)."""
+    normalized: dict[str, str] = {}
+    for key, value in raw.items():
+        if not isinstance(key, str) or not key.strip():
+            raise ValueError(f"Annotation {kind} keys must be non-empty strings.")
+        parts = [p.strip() for p in key.strip().split(".")]
+        if not (min_parts <= len(parts) <= max_parts) or not all(
+            _ANNOTATION_SEGMENT_RE.match(p) for p in parts
+        ):
+            expected = (
+                "'table' or 'schema.table'" if kind == "table" else "'table.column' or 'schema.table.column'"
+            )
+            raise ValueError(f"Invalid annotation {kind} key '{key}'. Expected {expected}.")
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"Annotation for {kind} '{key}' must be a non-empty string.")
+        text = value.strip()
+        if len(text) > MAX_ANNOTATION_CHARS:
+            raise ValueError(
+                f"Annotation for {kind} '{key}' exceeds {MAX_ANNOTATION_CHARS} characters."
+            )
+        normalized[".".join(parts).lower()] = text
+    return normalized
+
+
+class AnnotationsConfig(BaseModel):
+    """Business data dictionary (v1.2) injected into schema discovery tool outputs.
+
+    Keys are case-insensitive. Tables: `orders` or `public.orders`.
+    Columns: `orders.amount_cents` or `public.orders.amount_cents`.
+    Schema-qualified keys take precedence over unqualified ones.
+    """
+
+    tables: dict[str, str] = Field(default_factory=dict)
+    columns: dict[str, str] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def validate_annotations(self) -> AnnotationsConfig:
+        if len(self.tables) + len(self.columns) > MAX_ANNOTATION_ENTRIES:
+            raise ValueError(f"Too many annotations (max {MAX_ANNOTATION_ENTRIES} entries per connection).")
+        self.tables = _normalize_annotation_map(self.tables, kind="table", min_parts=1, max_parts=2)
+        self.columns = _normalize_annotation_map(self.columns, kind="column", min_parts=2, max_parts=3)
+        return self
+
+    @property
+    def is_empty(self) -> bool:
+        return not self.tables and not self.columns
+
 
 class PIIValuePatternConfig(BaseModel):
     """User-defined regex pattern for value-level PII redaction."""
@@ -134,6 +194,9 @@ class PIIValuePatternConfig(BaseModel):
         return self
 
 
+FullScanGuardMode = Literal["block", "warn", "off"]
+
+
 class GuardrailsConfig(BaseModel):
     """Production guardrails block (v1.1+) supported in both defaults and per-connection config."""
 
@@ -144,6 +207,9 @@ class GuardrailsConfig(BaseModel):
     max_cell_chars: int | None = Field(default=None, ge=50, le=50000)
     max_payload_bytes: int | None = Field(default=None, ge=1024, le=5_242_880)
     block_full_table_scan: bool | None = None
+    # v1.2: `block` rejects, `warn` executes but attaches `plan_guard_warning`, `off` skips the pre-flight
+    # EXPLAIN. Supersedes `block_full_table_scan` (true -> block, false -> off); set only one per level.
+    full_scan_guard_mode: FullScanGuardMode | None = None
     scan_row_threshold: int | None = Field(default=None, ge=1, le=1_000_000_000)
     allowed_schemas: list[str] | None = None
     blocked_tables: list[str] = Field(default_factory=list)
@@ -153,6 +219,11 @@ class GuardrailsConfig(BaseModel):
 
     @model_validator(mode="after")
     def validate_guardrails(self) -> GuardrailsConfig:
+        if self.block_full_table_scan is not None and self.full_scan_guard_mode is not None:
+            raise ValueError(
+                "Set either `full_scan_guard_mode` (block | warn | off) or the legacy "
+                "`block_full_table_scan` (true | false) in the same guardrails block, not both."
+            )
         invalid_presets = [p for p in self.pii_value_presets if p not in SUPPORTED_PII_VALUE_PRESETS]
         if invalid_presets:
             supported = ", ".join(sorted(SUPPORTED_PII_VALUE_PRESETS))
@@ -236,6 +307,7 @@ class ConnectionConfig(BaseModel):
     pool_max_size: int | None = Field(default=None, ge=1, le=50)
     masked_columns: list[str] = Field(default_factory=list)
     guardrails: GuardrailsConfig = Field(default_factory=GuardrailsConfig)
+    annotations: AnnotationsConfig = Field(default_factory=AnnotationsConfig)
 
 
 class EffectiveConnectionConfig(BaseModel):
@@ -254,6 +326,7 @@ class EffectiveConnectionConfig(BaseModel):
     max_cell_chars: int
     max_payload_bytes: int = DEFAULT_MAX_PAYLOAD_BYTES
     block_full_table_scan: bool | None = None
+    full_scan_guard_mode: FullScanGuardMode | None = None
     scan_row_threshold: int = DEFAULT_SCAN_ROW_THRESHOLD
     allowed_schemas: list[str] | None = None
     blocked_tables: list[str] = Field(default_factory=list)
@@ -262,13 +335,18 @@ class EffectiveConnectionConfig(BaseModel):
     masked_columns: list[str]
     pii_value_presets: list[str] = Field(default_factory=list)
     custom_pii_value_patterns: list[PIIValuePatternConfig] = Field(default_factory=list)
+    annotations: AnnotationsConfig = Field(default_factory=AnnotationsConfig)
 
     @model_validator(mode="after")
     def populate_v1_1_defaults(self) -> EffectiveConnectionConfig:
         if self.timeout_ms is None:
             self.timeout_ms = self.query_timeout_sec * 1000
-        if self.block_full_table_scan is None:
-            self.block_full_table_scan = self.environment == "prod"
+        if self.full_scan_guard_mode is None:
+            if self.block_full_table_scan is None:
+                self.block_full_table_scan = self.environment == "prod"
+            self.full_scan_guard_mode = "block" if self.block_full_table_scan else "off"
+        # Keep the legacy boolean in sync: it means "queries are rejected".
+        self.block_full_table_scan = self.full_scan_guard_mode == "block"
         return self
 
     def resolve_dsn(self) -> str:
@@ -389,13 +467,20 @@ class KacaSQLConfig(BaseModel):
             else (dg.max_payload_bytes if dg.max_payload_bytes is not None else DEFAULT_MAX_PAYLOAD_BYTES)
         )
 
-        # Environment-aware default for block_full_table_scan: True on prod unless explicitly overridden.
-        if cg.block_full_table_scan is not None:
-            block_full_table_scan = cg.block_full_table_scan
-        elif dg.block_full_table_scan is not None:
-            block_full_table_scan = dg.block_full_table_scan
-        else:
-            block_full_table_scan = conn.environment == "prod"
+        # Full-scan guard mode: connection beats defaults; at each level the explicit v1.2
+        # `full_scan_guard_mode` or legacy `block_full_table_scan` bool applies. Environment-aware
+        # default when neither level sets it: `block` on prod, `off` elsewhere.
+        def _level_mode(g: GuardrailsConfig) -> FullScanGuardMode | None:
+            if g.full_scan_guard_mode is not None:
+                return g.full_scan_guard_mode
+            if g.block_full_table_scan is not None:
+                return "block" if g.block_full_table_scan else "off"
+            return None
+
+        full_scan_guard_mode: FullScanGuardMode = (
+            _level_mode(cg) or _level_mode(dg) or ("block" if conn.environment == "prod" else "off")
+        )
+        block_full_table_scan = full_scan_guard_mode == "block"
 
         scan_row_threshold = (
             cg.scan_row_threshold
@@ -449,6 +534,7 @@ class KacaSQLConfig(BaseModel):
             max_cell_chars=max_cell_chars,
             max_payload_bytes=max_payload_bytes,
             block_full_table_scan=block_full_table_scan,
+            full_scan_guard_mode=full_scan_guard_mode,
             scan_row_threshold=scan_row_threshold,
             allowed_schemas=list(allowed_schemas) if allowed_schemas is not None else None,
             blocked_tables=blocked_tables,
@@ -457,6 +543,7 @@ class KacaSQLConfig(BaseModel):
             masked_columns=merged_masked,
             pii_value_presets=merged_presets,
             custom_pii_value_patterns=merged_value_patterns,
+            annotations=conn.annotations,
         )
 
 

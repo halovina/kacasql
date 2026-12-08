@@ -8,6 +8,7 @@ from typing import Any
 from mcp.server.mcpserver import MCPServer
 
 from kacasql.core.access_control import AccessPolicy
+from kacasql.core.annotations import annotate_table_payload
 from kacasql.core.connection_manager import ConnectionManager
 from kacasql.core.errors import AccessControlError, format_error_for_llm
 from kacasql.core.formatter import build_truncation_meta, format_query_rows
@@ -22,16 +23,7 @@ def _precheck_table_access(
     schema: str,
 ) -> None:
     """Enforce table/schema access before hitting the DB (handling MySQL's default 'public' fallback)."""
-    if engine == "postgres" or schema != "public":
-        policy.check_table_access(table, schema=schema)
-    else:
-        # For MySQL when schema='public', check table blocklist immediately;
-        # resolved schema is verified right after adapter resolves active DB.
-        if policy.is_table_blocked(table, schema=None):
-            raise AccessControlError(
-                f"Access to table '{table}' is blocked by connection guardrails.",
-                hint="This table is restricted by `blocked_tables` policy. Inspect another permitted table.",
-            )
+    policy.precheck_table_access(table, schema=schema, engine=engine)
 
 
 def register_inspection_tools(mcp: MCPServer, manager: ConnectionManager) -> None:
@@ -69,6 +61,16 @@ def register_inspection_tools(mcp: MCPServer, manager: ConnectionManager) -> Non
                 row_count=len(detail.columns),
             )
             payload = detail.model_dump()
+            for col in payload.get("columns", []):
+                # v1.2: only surface enum labels for enum columns (keeps v1.1 payload shape otherwise).
+                if not col.get("enum_values"):
+                    col.pop("enum_values", None)
+            annotate_table_payload(
+                payload,
+                adapter.config.annotations,
+                table=detail.table,
+                schema=detail.schema_name,
+            )
             payload["connection_id"] = resolved_id
             return payload
         except AccessControlError as exc:

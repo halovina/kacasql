@@ -63,7 +63,10 @@ connections:
       timeout_ms: 5000
       max_rows: 100
       max_payload_bytes: 51200
-      block_full_table_scan: true   # defaults to true automatically for environment: prod
+      # EXPLAIN-first full-scan guard: block | warn | off (defaults: block on environment: prod, off elsewhere).
+      # `warn` executes the query but returns `plan_guard_warning`; legacy `block_full_table_scan: true|false`
+      # still works (= block | off) but must not be combined with full_scan_guard_mode in the same block.
+      full_scan_guard_mode: block
       scan_row_threshold: 100000
       allowed_schemas:
         - "public"
@@ -85,3 +88,12 @@ connections:
       custom_pii_value_patterns:
         - name: "internal_api_key"
           pattern: "kaca_live_[A-Za-z0-9]{24,}"
+    # v1.2 Semantic Annotations (Business Data Dictionary) — injected into list_tables,
+    # describe_table, get_schema_subgraph and sample_rows so AI agents understand legacy
+    # tables and magic numbers. Keys: `table` | `schema.table`, `table.column` | `schema.table.column`.
+    annotations:
+      tables:
+        orders_legacy: "DEPRECATED. Do not query; use orders_v2 instead."
+        orders_v2: "Primary transactional table. status: 1=PENDING, 2=PAID, 3=CANCELLED."
+      columns:
+        orders_v2.amount_cents: "Stored in minor currency units (divide by 100 for IDR/USD)."

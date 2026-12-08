@@ -38,8 +38,10 @@ def redact_sql_literals(sql: str, *, dialect: str = "postgres") -> str:
         for expr in expressions:
             if expr is None:
                 continue
+            # Render a literal `?` (not the dialect placeholder such as PostgreSQL `%s`) so the same
+            # query yields the same template and `sql_hash` on every engine.
             transformed = expr.transform(
-                lambda node: exp.Placeholder() if isinstance(node, exp.Literal) else node
+                lambda node: exp.Var(this="?") if isinstance(node, exp.Literal) else node
             )
             redacted_parts.append(transformed.sql(dialect=dialect))
         if redacted_parts:

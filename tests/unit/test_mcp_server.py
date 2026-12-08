@@ -39,6 +39,9 @@ connections:
         "get_table_sample",
         "execute_read_query",
         "explain_query",
+        # v1.2 AI context engineering tools
+        "get_schema_subgraph",
+        "sample_rows",
     }
     assert expected_tools == tool_names
 

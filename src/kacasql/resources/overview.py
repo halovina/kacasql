@@ -22,9 +22,8 @@ def register_overview_resource(mcp: MCPServer, manager: ConnectionManager) -> No
             policy = AccessPolicy.from_config(adapter.config)
             overview = await adapter.get_overview()
             if policy.allowed_schemas is not None:
-                overview = overview.model_copy(
-                    update={"schemas": [s for s in overview.schemas if policy.is_schema_allowed(s)]}
-                )
+                # `schemas` holds `SchemaInfo` models (not strings): filter via the policy helper.
+                overview = overview.model_copy(update={"schemas": policy.filter_schemas(overview.schemas)})
             return json.dumps(overview.model_dump(), indent=2, ensure_ascii=False)
         except Exception as exc:
             return json.dumps(format_error_for_llm(exc), indent=2, ensure_ascii=False)

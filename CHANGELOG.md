@@ -4,6 +4,38 @@ All notable changes to **KacaSQL** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.0] - 2026-12-08
+
+### Added
+- **`get_schema_subgraph` Tool** (`tools/schema.py`, `core/schema_graph.py`): Engine-agnostic BFS over outbound + inbound foreign keys (`depth` 0–2, `max_tables` 1–50, up to 10 targets) returning compact DDL-like table summaries (types, PKs, FKs, non-PK indexes, enum values, comments, annotations) plus intra-subgraph FK edges. Respects `allowed_schemas`/`blocked_tables` (hidden neighbors and FKs never leak), degrades neighbor errors to `warnings`, and enforces `max_payload_bytes` with `_meta` truncation hints and `omitted_tables`.
+- **`sample_rows` Tool** (`tools/sampling.py`): Fast masked sampling with optional column projection (catalog-validated, case-insensitive). PostgreSQL uses `TABLESAMPLE SYSTEM (1)` on physical tables with ≥10k estimated rows and falls back to `LIMIT`; MySQL uses `LIMIT`. All cells go through column + value PII masking, cell truncation, and payload caps; column annotations are returned alongside.
+- **Semantic Annotations / Business Data Dictionary** (`core/config.py`, `core/annotations.py`): Per-connection `annotations.tables` / `annotations.columns` YAML block (case-insensitive, schema-qualified keys take precedence, validated fail-fast) injected into `list_tables`, `describe_table`, `get_schema_subgraph`, and `sample_rows`.
+- **Structured Query Linter & Index Advisor** (`core/plan_advisor.py`): `explain_query` now returns `advice` items (severity-sorted) combining `sqlglot` AST lint (non-sargable predicates, leading-wildcard `LIKE`, alias-aware WHERE/JOIN/ORDER BY column extraction), PostgreSQL/MySQL JSON plan analysis (full scans, large/disk sorts, nested loops over full scans, hash spills, implicit casts, filesort, temporary tables, row misestimates), and an index cross-check producing `missing_index` advice with suggested `CREATE INDEX` text. Fail-safe: advisor errors never break `explain_query`.
+- **Enum Values in `describe_table`**: PostgreSQL enum labels (`pg_enum`) and MySQL `enum(...)`/`set(...)` labels exposed as `enum_values` (only on enum columns).
+- **Full-scan guard modes** (`core/config.py`, `core/plan_guard.py`): new `guardrails.full_scan_guard_mode: block | warn | off`. `warn` runs the pre-flight EXPLAIN but still executes the query, attaching `plan_guard_warning` (`message`, `hint`, `offending_scans`) to the result and recording `detail: "plan_guard_warning"` in the audit trail — useful for measuring how often the guard would fire before enforcing it. The legacy `block_full_table_scan: true | false` keeps working (maps to `block` / `off`); setting both in the same `guardrails` block is a config error. Defaults are unchanged (`block` on `environment: prod`, `off` elsewhere), and the connection level overrides `defaults`.
+- `AccessPolicy.precheck_table_access` shared pre-DB access check; `BaseDatabaseAdapter.sample_rows` with a backward-compatible default (delegates to `get_table_sample`) so pre-v1.2 custom adapters keep working.
+- Unit tests (`tests/unit/test_v1_2_context.py`) and live PG/MySQL integration tests (`tests/integration/test_v1_2_context_live.py`).
+
+### Changed
+- `debug-slow-query` and `explore-table-context` prompts and server instructions now guide agents to `get_schema_subgraph`, `sample_rows`, and `explain_query` `advice`.
+- **Limit-aware exception covers filtered `LIMIT` on PostgreSQL**: `SELECT … WHERE <unindexed filter> LIMIT n` is no longer blocked when the estimated rows read before the LIMIT is satisfied — `n × table rows / matching rows`, from the planner's selectivity and `pg_class.reltuples` — stays under `scan_row_threshold` (e.g. `event_type = 'checkout' LIMIT 5` over 200k rows reads ~25). Still blocked: values the planner expects to be rare (the LIMIT does not cut the scan short), large limits, any sort/aggregate/hash between the LIMIT and the scan, and tables without catalog statistics. Like the planner, the estimate assumes matches are spread evenly; clustered data can read more, which `statement_timeout` still bounds. MySQL is unchanged (its plans report rows examined directly).
+- All v1.1 tool outputs are unchanged unless annotations are configured or a column is an enum (additive fields only); `get_table_sample` remains available.
+
+### Fixed
+- **EXPLAIN-first guard on PostgreSQL now compares rows READ, not rows returned** (`core/plan_guard.py`, `PostgresAdapter.get_relation_row_estimates`): `Seq Scan` `Plan Rows` is the post-filter estimate, so a selective filter over a large unindexed table (e.g. 200k rows read, ~40k returned) slipped under `scan_row_threshold`. The guard now uses `max(Plan Rows, pg_class.reltuples)` for relations visible on the search path or in explicitly referenced schemas, and reports `estimated_output_rows` alongside `estimated_rows` in `offending_scans`. Behavior change: such queries are now blocked when `block_full_table_scan` is enabled (default on `environment: prod`), matching MySQL. The limit-aware exception for unfiltered `LIMIT` peeks is unchanged; if the catalog lookup fails the guard falls back to plan estimates. Custom adapters keep working through a default `get_relation_row_estimates` that returns `{}`.
+- `db://{connection_id}/overview` resource returned `internal_error` whenever `allowed_schemas` was configured (it filtered `SchemaInfo` objects as strings); it now filters schemas correctly.
+- Index advisor no longer reports `implicit_cast` for binary-coercible `varchar`/`text` casts that PostgreSQL prints in plan filters (e.g. `(provider)::text = 'OVO'::text`), which do not prevent index usage.
+  When table metadata is available, real casts on non-string columns (e.g. `(id)::text` on an integer, or an enum cast to text) are still reported.
+- Audit SQL redaction now always renders literals as `?` (as documented) instead of the dialect placeholder (`%s` on PostgreSQL), so identical queries produce identical `sql_template` and `sql_hash` across engines. Note: `sql_hash` values for PostgreSQL queries differ from v1.1 audit records.
+
+### Test infrastructure
+- Extended deterministic Docker seed data (`docker/init-postgres.sql`, `docker/init-mysql.sql`) without touching the core fixtures existing tests rely on: a 200k-row `user_events` volume table (unindexed `event_type`), `support_tickets` with value-level PII in text/JSON, sensitive `billing_tokens`/`audit_logs`, a deeper FK graph (`shipments`, `product_reviews`), plus a PostgreSQL materialized view and partitioned table. Data contract documented in `docker/README.md`.
+- `docker-compose.yml`: PostgreSQL healthcheck now uses TCP (`pg_isready -h 127.0.0.1`) so containers report healthy only after seeding completes; UTC timezone on both engines; MySQL runs with `utf8mb4` and the init script sets `SET NAMES utf8mb4` (fixes mangled `—` in column comments).
+- `tests/integration/test_seed_data_contract.py`: live checks for exact seed counts, `TABLESAMPLE` sampling, default-threshold plan guard, index advisor, value-level PII redaction, blocked sensitive tables, and depth-2 subgraphs.
+
+### Tests
+- End-to-end MCP protocol flow suite (`tests/unit/test_mcp_flows.py`) driving every tool, the resource, and both prompts through the official in-process `mcp.Client` (legacy handshake + auto mode): schema validation, connection resolution, access control, SQL AST guard ordering, EXPLAIN-first guard, row/payload caps, PII masking, error sanitization, audit trail, stdout hygiene, and pool shutdown on disconnect.
+
 ## [1.1.0] - 2026-12-06
 
 ### Added

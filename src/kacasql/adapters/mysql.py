@@ -27,10 +27,12 @@ from kacasql.adapters.base import (
     RawQueryResult,
     RelationshipInfo,
     SchemaInfo,
+    SampleResult,
     SchemaSearchMatch,
     TableDetail,
     TableInfo,
 )
+from kacasql.adapters.base import resolve_requested_columns as _resolve_requested_columns
 from kacasql.core.config import EffectiveConnectionConfig
 from kacasql.core.errors import (
     ConfigError,
@@ -51,6 +53,22 @@ _INVALID_PERCENT_RE = re.compile(r"%(?![0-9A-Fa-f]{2})")
 def _quote_ident(name: str) -> str:
     """Safely quote a MySQL identifier using backticks."""
     return "`" + name.replace("`", "``") + "`"
+
+
+_MYSQL_ENUM_TYPE_RE = re.compile(r"^\s*(?:enum|set)\s*\((.*)\)\s*$", re.IGNORECASE | re.DOTALL)
+_MYSQL_ENUM_LABEL_RE = re.compile(r"'((?:[^'\\]|''|\\.)*)'")
+
+
+def _parse_mysql_enum_values(column_type: str) -> list[str] | None:
+    """Extract labels from a MySQL `enum('a','b')` / `set('x','y')` COLUMN_TYPE string."""
+    match = _MYSQL_ENUM_TYPE_RE.match(column_type or "")
+    if not match:
+        return None
+    labels = [
+        m.group(1).replace("''", "'").replace("\\'", "'")
+        for m in _MYSQL_ENUM_LABEL_RE.finditer(match.group(1))
+    ]
+    return labels or None
 
 
 def _format_bytes(size: int | None) -> str | None:
@@ -586,6 +604,7 @@ class MySQLAdapter(BaseDatabaseAdapter):
                         default=str(default_val) if default_val is not None else None,
                         is_primary_key=str(r[4]).upper() == "PRI",
                         comment=str(r[6]) if r[6] is not None else None,
+                        enum_values=_parse_mysql_enum_values(str(r[1])),
                     )
                 )
 
@@ -796,6 +815,53 @@ class MySQLAdapter(BaseDatabaseAdapter):
         elapsed_ms = (time.perf_counter() - start) * 1000.0
         return RawQueryResult(
             columns=columns,
+            rows=[list(r) for r in fetched],
+            truncated=False,
+            execution_time_ms=round(elapsed_ms, 2),
+        )
+
+    async def sample_rows(
+        self,
+        *,
+        table: str,
+        schema: str = "public",
+        columns: list[str] | None = None,
+        limit: int = 5,
+    ) -> SampleResult:
+        safe_limit = max(1, min(int(limit), 20))
+        start = time.perf_counter()
+        async with self._read_only_cursor() as cur:
+            target_schema = await self._resolve_schema(cur, schema)
+            await cur.execute(
+                """
+                SELECT COLUMN_NAME
+                FROM information_schema.COLUMNS
+                WHERE TABLE_SCHEMA = %s AND TABLE_NAME = %s
+                ORDER BY ORDINAL_POSITION
+                """,
+                (target_schema, table),
+            )
+            available = [str(r[0]) for r in await cur.fetchall()]
+            if not available:
+                raise DatabaseExecutionError(
+                    f"Table or view '{target_schema}.{table}' does not exist.",
+                    hint=f"Call `list_tables(schema='{target_schema}')` or `search_schema(query='{table}')` to find the exact name.",
+                )
+            if columns:
+                resolved = _resolve_requested_columns(columns, available, f"{target_schema}.{table}")
+                projection = ", ".join(_quote_ident(c) for c in resolved)
+            else:
+                projection = "*"
+            stmt = f"SELECT {projection} FROM {_quote_ident(target_schema)}.{_quote_ident(table)} LIMIT %s"
+            await cur.execute(stmt, (safe_limit,))
+            col_names = [desc[0] for desc in (cur.description or [])]
+            fetched = await cur.fetchall()
+        elapsed_ms = (time.perf_counter() - start) * 1000.0
+        return SampleResult(
+            schema_name=target_schema,
+            table=table,
+            sampling_method="limit",
+            columns=col_names,
             rows=[list(r) for r in fetched],
             truncated=False,
             execution_time_ms=round(elapsed_ms, 2),

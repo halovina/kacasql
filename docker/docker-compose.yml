@@ -1,3 +1,13 @@
+# KacaSQL integration-test databases (ephemeral: no volumes, re-seeded on every `up` after `down`).
+#
+#   docker compose -f docker/docker-compose.yml up -d --wait
+#   KACASQL_TEST_PG_DSN=postgresql://kacasql:kacasql_dev_password@127.0.0.1:5439/ecommerce \
+#   KACASQL_TEST_MYSQL_DSN=mysql://kacasql:kacasql_dev_password@127.0.0.1:3309/ecommerce \
+#     uv run pytest
+#   docker compose -f docker/docker-compose.yml down
+#
+# Seed data contract: docker/README.md
+
 services:
   postgres:
     image: postgres:16-alpine
@@ -6,15 +16,21 @@ services:
       POSTGRES_USER: kacasql
       POSTGRES_PASSWORD: kacasql_dev_password
       POSTGRES_DB: ecommerce
+      TZ: UTC
+      PGTZ: UTC
     ports:
-      - "5439:5432"
+      # Loopback only: these credentials are public, so never expose the port to the LAN.
+      - "127.0.0.1:5439:5432"
     volumes:
       - ./init-postgres.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U kacasql -d ecommerce"]
+      # `-h 127.0.0.1` forces TCP: during init the temporary server only listens on the unix socket,
+      # so the container is reported healthy only AFTER the seed script (200k rows) has finished.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U kacasql -d ecommerce"]
       interval: 3s
       timeout: 3s
-      retries: 10
+      retries: 40
+      start_period: 10s
 
   mysql:
     image: mysql:8.4
@@ -24,12 +40,21 @@ services:
       MYSQL_DATABASE: ecommerce
       MYSQL_USER: kacasql
       MYSQL_PASSWORD: kacasql_dev_password
+      TZ: UTC
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_0900_ai_ci
+      - --default-time-zone=+00:00
     ports:
-      - "3309:3306"
+      # Loopback only: these credentials are public, so never expose the port to the LAN.
+      - "127.0.0.1:3309:3306"
     volumes:
       - ./init-mysql.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
     healthcheck:
-      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -u kacasql -pkacasql_dev_password"]
+      # TCP ping: the init-time temporary server runs with --skip-networking, so this only succeeds
+      # once seeding has completed and the real server is accepting connections.
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -u kacasql -pkacasql_dev_password --silent"]
       interval: 3s
       timeout: 5s
-      retries: 20
+      retries: 60
+      start_period: 20s

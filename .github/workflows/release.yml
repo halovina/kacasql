@@ -1,0 +1,146 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-release:
+    name: Build Wheel & Publish GitHub Release
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Set up Python 3.13
+        run: uv python install 3.13
+
+      - name: Verify git tag matches pyproject.toml version
+        id: version
+        env:
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+        run: |
+          python3 - <<'EOF'
+          import os
+          import re
+          import sys
+          import tomllib
+          from pathlib import Path
+
+          tag = os.environ["GITHUB_REF_NAME"]
+          tag_version = tag.removeprefix("v")
+
+          with Path("pyproject.toml").open("rb") as fh:
+              pkg_version = tomllib.load(fh)["project"]["version"]
+
+          if tag_version != pkg_version:
+              print(
+                  f"::error::Tag '{tag}' (version '{tag_version}') does not match "
+                  f"pyproject.toml version '{pkg_version}'.",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+
+          is_prerelease = "true" if re.search(r"[-]|a\d|b\d|rc\d", tag_version) else "false"
+          with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as out:
+              out.write(f"value={pkg_version}\n")
+              out.write(f"prerelease={is_prerelease}\n")
+
+          print(f"Verified release version: {pkg_version} (prerelease={is_prerelease})")
+          EOF
+
+      - name: Install dependencies
+        run: uv sync --frozen --python 3.13
+
+      - name: Run unit tests
+        run: uv run --python 3.13 pytest tests/unit/ -v
+
+      - name: Build wheel and source distribution
+        run: uv build
+
+      - name: Smoke-test built wheel
+        env:
+          EXPECTED_VERSION: ${{ steps.version.outputs.value }}
+        run: |
+          WHEEL_PATH=$(ls dist/*.whl)
+          echo "Testing built wheel: ${WHEEL_PATH}"
+          ACTUAL=$(uvx --isolated --from "${WHEEL_PATH}" kacasql --version)
+          echo "CLI output: ${ACTUAL}"
+          if [ "${ACTUAL}" != "kacasql ${EXPECTED_VERSION}" ]; then
+            echo "::error::Expected 'kacasql ${EXPECTED_VERSION}', got '${ACTUAL}'"
+            exit 1
+          fi
+
+      - name: Generate SHA-256 checksums
+        run: |
+          cd dist
+          sha256sum *.whl *.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Extract release notes from CHANGELOG.md
+        id: notes
+        env:
+          RELEASE_VERSION: ${{ steps.version.outputs.value }}
+        run: |
+          python3 - <<'EOF'
+          import os
+          import re
+          from pathlib import Path
+
+          version = os.environ["RELEASE_VERSION"]
+          changelog_path = Path("CHANGELOG.md")
+          notes_path = Path("dist/RELEASE_NOTES.md")
+
+          extracted = ""
+          if changelog_path.is_file():
+              content = changelog_path.read_text(encoding="utf-8")
+              pattern = re.compile(
+                  rf"^## \[{re.escape(version)}\][^\n]*\n(.*?)(?=^## \[|\Z)",
+                  re.MULTILINE | re.DOTALL,
+              )
+              match = pattern.search(content)
+              if match:
+                  extracted = match.group(1).strip()
+
+          has_notes = "true" if extracted else "false"
+          if extracted:
+              notes_path.write_text(extracted + "\n", encoding="utf-8")
+
+          with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as out:
+              out.write(f"has_notes={has_notes}\n")
+          EOF
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/*.whl
+            dist/*.tar.gz
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: KacaSQL ${{ github.ref_name }}
+          prerelease: ${{ steps.version.outputs.prerelease == 'true' }}
+          body_path: ${{ steps.notes.outputs.has_notes == 'true' && 'dist/RELEASE_NOTES.md' || '' }}
+          generate_release_notes: ${{ steps.notes.outputs.has_notes != 'true' }}
+          files: |
+            dist/*.whl
+            dist/*.tar.gz
+            dist/SHA256SUMS.txt

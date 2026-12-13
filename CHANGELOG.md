@@ -4,6 +4,16 @@ All notable changes to **KacaSQL** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.1] - 2026-12-13
+
+### Added
+- **Automated Wheel & Release Publishing (`.github/workflows/release.yml`)**: Pushing a `v*` git tag now verifies tag/version parity against `pyproject.toml`, runs unit tests, builds `.whl` and `.tar.gz` via `uv build`, smoke-tests the built wheel (`kacasql --version`), generates `SHA256SUMS.txt`, attaches GitHub build provenance attestation (`actions/attest-build-provenance`), extracts release notes from `CHANGELOG.md`, and publishes all artifacts to GitHub Releases.
+
+### Changed
+- **Single-Source Version Resolution (`src/kacasql/__init__.py`)**: `__version__` now reads dynamically from `importlib.metadata.version("kacasql")` with a `tomllib` fallback to `pyproject.toml`, eliminating manual version duplication.
+- **PEP 639 License Metadata (`pyproject.toml`)**: Migrated to `hatchling>=1.27`, `license = "MIT"`, and `license-files = ["LICENSE"]`.
+- **Wheel-First `uvx` Setup Docs (`README.md`)**: Updated Antigravity IDE and Claude Desktop MCP config examples to install directly from the prebuilt GitHub Release `.whl`.
+
 ## [1.2.0] - 2026-12-08
 
 ### Added

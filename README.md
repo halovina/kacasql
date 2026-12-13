@@ -2,7 +2,7 @@
 
 > **See through your database with AI — without ever breaking it.** Strict read-only, multi-connection Model Context Protocol (MCP) server for **PostgreSQL** and **MySQL**, purpose-built for backend developers.
 
-![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg) ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg) ![Version: 1.2.0](https://img.shields.io/badge/version-1.2.0-brightgreen.svg) <img src="https://github.com/halovina/kacasql/actions/workflows/ci.yml/badge.svg" alt="CI" width="80" />
+![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg) ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg) ![Version: 1.2.1](https://img.shields.io/badge/version-1.2.1-brightgreen.svg) <img src="https://github.com/halovina/kacasql/actions/workflows/ci.yml/badge.svg" alt="CI" width="80" />
 
 *Kaca* means **glass** in Indonesian: your AI coding assistant can clearly inspect schemas, relationships, indexes, sample data, and query execution plans—while a strict read-only barrier and production guardrails keep your data untouchable.
 
@@ -111,7 +111,7 @@ connections:
 
 1. Open (or create) your global Antigravity MCP config file:
    - **macOS / Linux**: `~/.gemini/config/mcp_config.json`
-2. Add the `kacasql` server under `"mcpServers"` pointing directly to the `v1.2.0` GitHub release:
+2. Add the `kacasql` server under `"mcpServers"` pointing directly to the prebuilt `v1.2.1` wheel on GitHub Releases (faster — no git clone or build required):
 
    ```json
    {
@@ -120,7 +120,7 @@ connections:
          "command": "/Users/<your-user>/.local/bin/uvx",
          "args": [
            "--from",
-           "git+https://github.com/halovina/kacasql.git@v1.2.0",
+           "https://github.com/halovina/kacasql/releases/download/v1.2.1/kacasql-1.2.1-py3-none-any.whl",
            "kacasql"
          ],
          "env": {
@@ -131,6 +131,7 @@ connections:
      }
    }
    ```
+   *(You can also install from source via `"git+https://github.com/halovina/kacasql.git@v1.2.1"`.)*
 3. Verify the connection in Antigravity IDE via **Additional Options (`...`) > MCP Servers** — you should see `kacasql` connected with all 11 tools available.
 
 #### Option B: Claude Desktop
@@ -140,7 +141,7 @@ connections:
    - **Windows**: `%APPDATA%\Claude\claude_desktop_config.json`
    - **Linux**: `~/.config/Claude/claude_desktop_config.json`
    *(In Claude Desktop, you can also open **Settings > Developer > Edit Config**.)*
-2. Add the `kacasql` server under `"mcpServers"` pointing directly to the `v1.2.0` GitHub release:
+2. Add the `kacasql` server under `"mcpServers"` pointing directly to the prebuilt `v1.2.1` wheel on GitHub Releases (faster — no git clone or build required):
 
    ```json
    {
@@ -149,7 +150,7 @@ connections:
          "command": "/Users/<your-user>/.local/bin/uvx",
          "args": [
            "--from",
-           "git+https://github.com/halovina/kacasql.git@v1.2.0",
+           "https://github.com/halovina/kacasql/releases/download/v1.2.1/kacasql-1.2.1-py3-none-any.whl",
            "kacasql"
          ],
          "env": {
@@ -160,6 +161,7 @@ connections:
      }
    }
    ```
+   *(You can also install from source via `"git+https://github.com/halovina/kacasql.git@v1.2.1"`.)*
 3. **Quit and reopen Claude Desktop** completely (Cmd+Q on macOS) so it loads the new MCP server.
 4. Click the tools icon in the chat input to verify `kacasql` tools are active.
 

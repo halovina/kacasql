@@ -62,7 +62,7 @@ See [userguide/getting-started.md](./userguide/getting-started.md) for complete 
 - **`v1.0` – `v1.3` (Done)**: PostgreSQL, MySQL & SQLite read-only engines, production guardrails, PII masking, AI context discovery (`get_schema_subgraph`, `sample_rows`, annotations, index advisor), built-in SSH Bastion & TLS.
 - **`v2.0` (Done)**: Modular toolsets (`core` + `analytics`), Data Analyst tools (`profile_table`, `check_freshness`, `compare_schemas`), DuckDB strict read-only engine + `allowed_paths` sandbox, `check_connections`, `list_tables(schema="*")`, partitioned table stats, compact JSON, and default credential table denylist.
 - **`v2.1` (Planned)**: BigQuery read-only adapter (`kacasql[bigquery]`), pre-flight `dry_run` cost guard (`max_bytes_billed`), and masked large-result offloading to Parquet/CSV.
-- **`v2.2` (Planned)**: Verified parameterized queries (YAML) and lightweight semantic layer (`metrics` & business `glossary`). See [docs/kacasql_roadmap_v2.md](./docs/kacasql_roadmap_v2.md).
+- **`v2.2` (Planned)**: Verified parameterized queries (YAML) and lightweight semantic layer (`metrics` & business `glossary`). 
 
 ## Changelog & License
 

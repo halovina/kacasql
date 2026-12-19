@@ -10,6 +10,7 @@ from mcp.server.mcpserver import MCPServer
 from kacasql.core.connection_manager import ConnectionManager
 from kacasql.prompts.developer import register_developer_prompts
 from kacasql.resources.overview import register_overview_resource
+from kacasql.tools.analytics import register_analytics_tools
 from kacasql.tools.discovery import register_discovery_tools
 from kacasql.tools.inspection import register_inspection_tools
 from kacasql.tools.query import register_query_tools
@@ -41,11 +42,15 @@ def create_server(manager: ConnectionManager) -> MCPServer:
         lifespan=lifespan,
     )
 
-    register_discovery_tools(mcp, manager)
-    register_inspection_tools(mcp, manager)
-    register_query_tools(mcp, manager)
-    register_schema_tools(mcp, manager)
-    register_sampling_tools(mcp, manager)
+    enabled_toolsets = set(manager.enabled_toolsets)
+    if "core" in enabled_toolsets:
+        register_discovery_tools(mcp, manager)
+        register_inspection_tools(mcp, manager)
+        register_query_tools(mcp, manager)
+        register_schema_tools(mcp, manager)
+        register_sampling_tools(mcp, manager)
+    if "analytics" in enabled_toolsets:
+        register_analytics_tools(mcp, manager)
     register_overview_resource(mcp, manager)
     register_developer_prompts(mcp)
 

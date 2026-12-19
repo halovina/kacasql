@@ -51,26 +51,25 @@ SECRET_FRAGMENTS = ("S3cr3t-P4ss", "admin_user", "db-primary.internal.example")
 
 ALL_TOOLS = {
     "list_connections",
+    "check_connections",
     "list_schemas",
     "list_tables",
     "search_schema",
     "describe_table",
     "get_table_relationships",
-    "get_table_sample",
     "execute_read_query",
     "explain_query",
     "get_schema_subgraph",
     "sample_rows",
 }
 
-# Minimal valid arguments for every database-backed tool (everything except list_connections).
+# Minimal valid arguments for every database-backed tool (everything except list_connections / check_connections).
 DB_TOOL_ARGS: dict[str, dict[str, Any]] = {
     "list_schemas": {},
     "list_tables": {},
     "search_schema": {"query": "order"},
     "describe_table": {"table": "orders"},
     "get_table_relationships": {"table": "orders"},
-    "get_table_sample": {"table": "orders"},
     "execute_read_query": {"sql": "SELECT id FROM orders WHERE id = 1"},
     "explain_query": {"sql": "SELECT id FROM orders WHERE id = 1"},
     "get_schema_subgraph": {"target_tables": ["orders"]},
@@ -344,8 +343,8 @@ async def test_handshake_and_primitive_discovery(harness_factory: Any, mode: str
         assert tool.description and len(tool.description) > 20, name
         props = tool.input_schema.get("properties", {})
         required = set(tool.input_schema.get("required", []))
-        if name != "list_connections":
-            # Rule: every DB tool takes an explicit, optional connection_id (no global active connection).
+        if name not in ("list_connections", "check_connections"):
+            # Rule: every single-DB tool takes an explicit, optional connection_id (no global active connection).
             assert "connection_id" in props, name
             assert "connection_id" not in required, name
 
@@ -407,7 +406,8 @@ async def test_multi_connection_requires_explicit_connection_id(harness_factory:
 async def test_concurrent_calls_share_one_lazily_created_adapter(harness_factory: Any) -> None:
     h = await harness_factory(_single())
     results = await asyncio.gather(*(h.call("list_tables") for _ in range(15)))
-    assert all(r["count"] == 3 for r in results)
+    # `billing_tokens` is automatically hidden by v2.0 default credential table denylist (*token*)
+    assert all(r["count"] == 2 for r in results)
     assert h.factory_calls == ["db"]
 
 
@@ -420,7 +420,15 @@ async def test_list_connections_exposes_only_safe_metadata(harness_factory: Any)
     res = await h.call("list_connections")
     assert res["count"] == 2
     for conn in res["connections"]:
-        assert set(conn) == {"connection_id", "engine", "environment", "access_mode", "description"}
+        # `owner` is omitted when None (compact JSON in v2.0)
+        assert set(conn) == {
+            "connection_id",
+            "engine",
+            "environment",
+            "access_mode",
+            "description",
+            "tags",
+        }
         assert conn["access_mode"] == "read_only"
     assert "KACASQL_FLOW_DSN" not in json.dumps(res)  # not even the env var name
 
@@ -458,7 +466,7 @@ async def test_discovery_flow_filters_schemas_tables_and_search(harness_factory:
 async def test_inspection_flow_blocks_before_db_and_filters_relationships(harness_factory: Any) -> None:
     h = await harness_factory(_single(guardrails=GUARDED))
 
-    for tool in ("describe_table", "get_table_relationships", "get_table_sample", "sample_rows"):
+    for tool in ("describe_table", "get_table_relationships", "sample_rows"):
         blocked = await h.call(tool, {"table": "billing_tokens"})
         assert blocked["error_type"] == "access_control_rejected", tool
         other_schema = await h.call(tool, {"table": "orders", "schema": "private"})
@@ -480,7 +488,7 @@ async def test_inspection_flow_blocks_before_db_and_filters_relationships(harnes
 
 async def test_sampling_tools_mask_pii_columns_and_values(harness_factory: Any) -> None:
     h = await harness_factory(_single(guardrails={"pii_value_presets": ["email"]}))
-    for tool in ("get_table_sample", "sample_rows"):
+    for tool in ("sample_rows",):
         res = await h.call(tool, {"table": "orders", "limit": 500})
         row = res["rows"][0]
         assert row["password_hash"] == "***MASKED***", tool

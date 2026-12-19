@@ -132,7 +132,12 @@ def register_query_tools(mcp: MCPServer, manager: ConnectionManager) -> None:
             policy = AccessPolicy.from_config(adapter.config)
 
             # Layer 1: AST read-only & access control validation
-            validated_sql = validate_read_only_sql(sql, dialect=dialect, access_policy=policy)
+            validated_sql = validate_read_only_sql(
+                sql,
+                dialect=dialect,
+                access_policy=policy,
+                allowed_paths=adapter.config.allowed_paths,
+            )
 
             # Layer 1.5: EXPLAIN-first full table scan guard.
             # Mode `block` (default on prod) rejects; `warn` executes and attaches `plan_guard_warning`;
@@ -291,7 +296,12 @@ def register_query_tools(mcp: MCPServer, manager: ConnectionManager) -> None:
             policy = AccessPolicy.from_config(adapter.config)
 
             # Layer 1: AST read-only & access control validation
-            validated_sql = validate_read_only_sql(sql, dialect=dialect, access_policy=policy)
+            validated_sql = validate_read_only_sql(
+                sql,
+                dialect=dialect,
+                access_policy=policy,
+                allowed_paths=adapter.config.allowed_paths,
+            )
 
             # Layer 2: EXPLAIN inside READ ONLY transaction + ROLLBACK
             result = await adapter.explain_query(

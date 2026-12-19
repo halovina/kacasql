@@ -39,7 +39,7 @@ class AccessPolicy:
             resolved_default = default_schema
         elif config.engine == "postgres":
             resolved_default = "public"
-        elif config.engine == "sqlite":
+        elif config.engine in ("sqlite", "duckdb"):
             resolved_default = "main"
         else:
             resolved_default = ""

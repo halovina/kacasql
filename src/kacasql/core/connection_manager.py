@@ -6,7 +6,12 @@ import asyncio
 import logging
 from typing import TYPE_CHECKING, Callable
 
-from kacasql.core.config import EffectiveConnectionConfig, KacaSQLConfig, PublicConnectionInfo
+from kacasql.core.config import (
+    EffectiveConnectionConfig,
+    KacaSQLConfig,
+    PublicConnectionInfo,
+    ToolsetName,
+)
 from kacasql.core.errors import (
     AmbiguousConnectionError,
     ConfigError,
@@ -35,9 +40,20 @@ def _default_adapter_factory(cfg: EffectiveConnectionConfig) -> BaseDatabaseAdap
         from kacasql.adapters.sqlite import SQLiteAdapter
 
         return SQLiteAdapter(cfg)
+    if cfg.engine == "duckdb":
+        try:
+            from kacasql.adapters.duckdb import DuckDBAdapter
+        except ImportError as exc:
+            raise ConfigError(
+                f"DuckDB engine requested for connection '{cfg.connection_id}', "
+                "but the optional 'duckdb' adapter/dependency is not installed.",
+                hint="Install the DuckDB extra via `uv add 'kacasql[duckdb]'` or `uvx 'kacasql[duckdb]'`.",
+            ) from exc
+
+        return DuckDBAdapter(cfg)
     raise ConfigError(
         f"Unsupported database engine '{cfg.engine}' for connection '{cfg.connection_id}'.",
-        hint="Supported engines are 'postgres', 'mysql', and 'sqlite'.",
+        hint="Supported engines are 'postgres', 'mysql', 'sqlite', and 'duckdb'.",
     )
 
 
@@ -56,6 +72,11 @@ class ConnectionManager:
         self._locks: dict[str, asyncio.Lock] = {
             conn_id: asyncio.Lock() for conn_id in config.connections
         }
+
+    @property
+    def enabled_toolsets(self) -> tuple[ToolsetName, ...]:
+        """Return the enabled toolsets from the loaded configuration."""
+        return self._config.get_enabled_toolsets()
 
     def list_connections(self) -> list[PublicConnectionInfo]:
         """Return safe metadata for all configured connections (never credentials)."""

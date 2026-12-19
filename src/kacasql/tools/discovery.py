@@ -1,7 +1,8 @@
-"""Discovery MCP tools: list_connections, list_schemas, list_tables, search_schema."""
+"""Discovery MCP tools: list_connections, check_connections, list_schemas, list_tables, search_schema."""
 
 from __future__ import annotations
 
+import asyncio
 import time
 from typing import Any
 
@@ -11,6 +12,7 @@ from kacasql.core.access_control import AccessPolicy
 from kacasql.core.annotations import get_table_annotation
 from kacasql.core.connection_manager import ConnectionManager
 from kacasql.core.errors import AccessControlError, format_error_for_llm
+from kacasql.core.formatter import strip_nulls
 from kacasql.core.logging_utils import audit_log
 
 
@@ -34,10 +36,96 @@ def register_discovery_tools(mcp: MCPServer, manager: ConnectionManager) -> None
                 duration_ms=(time.perf_counter() - start) * 1000.0,
                 row_count=len(conns),
             )
-            return {"connections": conns, "count": len(conns)}
+            return strip_nulls({"connections": conns, "count": len(conns)})
         except Exception as exc:
             audit_log(
                 tool="list_connections",
+                connection_id=None,
+                status="error",
+                duration_ms=(time.perf_counter() - start) * 1000.0,
+                detail=exc.__class__.__name__,
+            )
+            return format_error_for_llm(exc)
+
+    @mcp.tool()
+    async def check_connections(
+        connection_ids: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Run a concurrent health check across all configured connections (or a selected subset).
+
+        Returns connectivity status, latency in milliseconds, server version, and sanitized error
+        details for each connection in a single round-trip — never exposes credentials or hosts.
+
+        Args:
+            connection_ids: Optional list of connection IDs to check. Checks all configured connections when omitted.
+        """
+        start = time.perf_counter()
+        try:
+            configured = {c.connection_id: c for c in manager.list_connections()}
+            if connection_ids is not None:
+                targets = list(dict.fromkeys(cid.strip() for cid in connection_ids if cid and cid.strip()))
+                if not targets:
+                    return {
+                        "error": True,
+                        "error_type": "invalid_input",
+                        "message": "connection_ids cannot be empty when explicitly provided.",
+                        "hint": "Omit connection_ids to check all configured connections, or pass valid IDs.",
+                    }
+            else:
+                targets = list(configured.keys())
+
+            async def _probe(cid: str) -> dict[str, Any]:
+                t0 = time.perf_counter()
+                meta = configured.get(cid)
+                try:
+                    resolved = manager.resolve_connection_id(cid)
+                    adapter = await manager.get_adapter(resolved)
+                    overview = await adapter.get_overview()
+                    latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                    return {
+                        "connection_id": resolved,
+                        "engine": adapter.config.engine,
+                        "environment": adapter.config.environment,
+                        "status": "ok",
+                        "latency_ms": latency_ms,
+                        "server_version": overview.version,
+                        "database_name": overview.database_name,
+                    }
+                except Exception as exc:
+                    latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                    err = format_error_for_llm(exc)
+                    return {
+                        "connection_id": cid,
+                        "engine": meta.engine if meta else None,
+                        "environment": meta.environment if meta else None,
+                        "status": "error",
+                        "latency_ms": latency_ms,
+                        "error_type": err["error_type"],
+                        "error": err["message"],
+                        "hint": err.get("hint"),
+                    }
+
+            results = list(await asyncio.gather(*(_probe(cid) for cid in targets)))
+            healthy = sum(1 for r in results if r["status"] == "ok")
+            unhealthy = len(results) - healthy
+            audit_log(
+                tool="check_connections",
+                connection_id=None,
+                status="ok",
+                duration_ms=(time.perf_counter() - start) * 1000.0,
+                row_count=len(results),
+            )
+            return strip_nulls(
+                {
+                    "connections": results,
+                    "total": len(results),
+                    "healthy": healthy,
+                    "unhealthy": unhealthy,
+                }
+            )
+        except Exception as exc:
+            audit_log(
+                tool="check_connections",
                 connection_id=None,
                 status="error",
                 duration_ms=(time.perf_counter() - start) * 1000.0,
@@ -72,11 +160,13 @@ def register_discovery_tools(mcp: MCPServer, manager: ConnectionManager) -> None
                 duration_ms=(time.perf_counter() - start) * 1000.0,
                 row_count=len(schemas),
             )
-            return {
-                "connection_id": resolved_id,
-                "schemas": [s.model_dump() for s in schemas],
-                "count": len(schemas),
-            }
+            return strip_nulls(
+                {
+                    "connection_id": resolved_id,
+                    "schemas": [s.model_dump() for s in schemas],
+                    "count": len(schemas),
+                }
+            )
         except Exception as exc:
             audit_log(
                 tool="list_schemas",
@@ -95,9 +185,11 @@ def register_discovery_tools(mcp: MCPServer, manager: ConnectionManager) -> None
     ) -> dict[str, Any]:
         """List tables and views in a schema with estimated row counts, sizes, and comments.
 
+        Pass `schema="*"` to scan all permitted non-system schemas in a single round-trip.
+
         Args:
             connection_id: Target connection ID (optional only if exactly 1 connection is configured).
-            schema: Schema name to inspect (default 'public').
+            schema: Schema name to inspect (default 'public'), or '*' for all permitted schemas.
             include_views: Whether to include views and materialized views (default True).
         """
         start = time.perf_counter()
@@ -106,12 +198,29 @@ def register_discovery_tools(mcp: MCPServer, manager: ConnectionManager) -> None
             resolved_id = manager.resolve_connection_id(connection_id)
             adapter = await manager.get_adapter(resolved_id)
             policy = AccessPolicy.from_config(adapter.config)
-            if adapter.config.engine == "postgres" or schema != "public":
-                policy.check_schema_access(schema)
-            raw_tables = await adapter.list_tables(schema=schema, include_views=include_views)
-            if raw_tables:
-                policy.check_schema_access(raw_tables[0].schema_name)
-            tables = policy.filter_tables(raw_tables)
+            schemas_scanned: list[str] | None = None
+
+            if schema.strip() == "*":
+                permitted_schemas = policy.filter_schemas(
+                    await adapter.list_schemas(include_system=False)
+                )
+                schemas_scanned = [s.name for s in permitted_schemas]
+                per_schema_lists = await asyncio.gather(
+                    *(
+                        adapter.list_tables(schema=s.name, include_views=include_views)
+                        for s in permitted_schemas
+                    )
+                )
+                raw_tables = [t for group in per_schema_lists for t in group]
+                tables = policy.filter_tables(raw_tables)
+            else:
+                if adapter.config.engine == "postgres" or schema != "public":
+                    policy.check_schema_access(schema)
+                raw_tables = await adapter.list_tables(schema=schema, include_views=include_views)
+                if raw_tables:
+                    policy.check_schema_access(raw_tables[0].schema_name)
+                tables = policy.filter_tables(raw_tables)
+
             audit_log(
                 tool="list_tables",
                 connection_id=resolved_id,
@@ -128,12 +237,15 @@ def register_discovery_tools(mcp: MCPServer, manager: ConnectionManager) -> None
                     )
                     if note:
                         item["annotation"] = note
-            return {
+            payload: dict[str, Any] = {
                 "connection_id": resolved_id,
                 "schema": schema,
                 "tables": table_payloads,
                 "count": len(tables),
             }
+            if schemas_scanned is not None:
+                payload["schemas_scanned"] = schemas_scanned
+            return strip_nulls(payload)
         except AccessControlError as exc:
             audit_log(
                 tool="list_tables",
@@ -201,12 +313,14 @@ def register_discovery_tools(mcp: MCPServer, manager: ConnectionManager) -> None
                 duration_ms=(time.perf_counter() - start) * 1000.0,
                 row_count=len(matches),
             )
-            return {
-                "connection_id": resolved_id,
-                "query": query.strip(),
-                "matches": [m.model_dump() for m in matches],
-                "count": len(matches),
-            }
+            return strip_nulls(
+                {
+                    "connection_id": resolved_id,
+                    "query": query.strip(),
+                    "matches": [m.model_dump() for m in matches],
+                    "count": len(matches),
+                }
+            )
         except AccessControlError as exc:
             audit_log(
                 tool="search_schema",

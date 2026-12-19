@@ -19,19 +19,23 @@ from psycopg_pool import AsyncConnectionPool
 from kacasql.adapters.base import (
     BaseDatabaseAdapter,
     ColumnInfo,
+    ColumnProfile,
     ConstraintInfo,
     DatabaseOverview,
     ExplainResult,
     ForeignKeyInfo,
+    FreshnessResult,
     InboundForeignKeyInfo,
     IndexInfo,
     RawQueryResult,
     RelationshipInfo,
-    SchemaInfo,
     SampleResult,
+    SchemaInfo,
     SchemaSearchMatch,
     TableDetail,
     TableInfo,
+    TableProfile,
+    detect_timestamp_columns,
 )
 from kacasql.adapters.base import resolve_requested_columns as _resolve_requested_columns
 from kacasql.core.config import EffectiveConnectionConfig, has_valid_uri_host_ports
@@ -448,16 +452,41 @@ class PostgresAdapter(BaseDatabaseAdapter):
                     ELSE 'other'
                 END AS table_type,
                 CASE
-                    WHEN c.relkind IN ('r', 'p', 'm') AND c.reltuples >= 0 THEN c.reltuples::bigint
+                    WHEN c.relkind = 'p' THEN (
+                        SELECT CASE
+                            WHEN BOOL_OR(pc.reltuples >= 0) THEN SUM(GREATEST(pc.reltuples, 0))::bigint
+                            ELSE NULL
+                        END
+                        FROM pg_catalog.pg_partition_tree(c.oid) pt
+                        JOIN pg_catalog.pg_class pc ON pc.oid = pt.relid
+                        WHERE pt.isleaf
+                    )
+                    WHEN c.relkind IN ('r', 'm') AND c.reltuples >= 0 THEN c.reltuples::bigint
                     ELSE NULL
                 END AS estimated_rows,
                 CASE
-                    WHEN c.relkind IN ('r', 'p', 'm') THEN pg_size_pretty(pg_total_relation_size(c.oid))
+                    WHEN c.relkind = 'p' THEN (
+                        SELECT pg_size_pretty(COALESCE(SUM(pg_total_relation_size(pt.relid)), 0)::bigint)
+                        FROM pg_catalog.pg_partition_tree(c.oid) pt
+                        WHERE pt.isleaf
+                    )
+                    WHEN c.relkind IN ('r', 'm') THEN pg_size_pretty(pg_total_relation_size(c.oid))
                     ELSE NULL
                 END AS total_size,
+                CASE
+                    WHEN c.relkind = 'p' THEN (
+                        SELECT MAX(GREATEST(pst.last_analyze, pst.last_autoanalyze))
+                        FROM pg_catalog.pg_partition_tree(c.oid) pt
+                        JOIN pg_catalog.pg_stat_all_tables pst ON pst.relid = pt.relid
+                        WHERE pt.isleaf
+                    )
+                    WHEN c.relkind IN ('r', 'm') THEN GREATEST(st.last_analyze, st.last_autoanalyze)
+                    ELSE NULL
+                END AS stats_last_analyzed,
                 obj_description(c.oid, 'pg_class') AS comment
             FROM pg_catalog.pg_class c
             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+            LEFT JOIN pg_catalog.pg_stat_all_tables st ON st.relid = c.oid
             WHERE n.nspname = %s
               AND c.relkind = ANY(%s)
             ORDER BY c.relname
@@ -472,7 +501,10 @@ class PostgresAdapter(BaseDatabaseAdapter):
                 table_type=row[2],
                 estimated_rows=int(row[3]) if row[3] is not None else None,
                 total_size=row[4],
-                comment=row[5],
+                stats_last_analyzed=(
+                    row[5].isoformat() if hasattr(row[5], "isoformat") else row[5]
+                ),
+                comment=row[6],
             )
             for row in rows
         ]
@@ -545,7 +577,7 @@ class PostgresAdapter(BaseDatabaseAdapter):
 
     async def describe_table(self, *, table: str, schema: str = "public") -> TableDetail:
         async with self._read_only_cursor() as cur:
-            # 1. Basic table metadata
+            # 1. Basic table metadata (aggregates size, rows & analyze time across leaf partitions)
             await cur.execute(
                 """
                 SELECT
@@ -558,16 +590,41 @@ class PostgresAdapter(BaseDatabaseAdapter):
                         ELSE 'other'
                     END AS table_type,
                     CASE
-                        WHEN c.relkind IN ('r', 'p', 'm') AND c.reltuples >= 0 THEN c.reltuples::bigint
+                        WHEN c.relkind = 'p' THEN (
+                            SELECT CASE
+                                WHEN BOOL_OR(pc.reltuples >= 0) THEN SUM(GREATEST(pc.reltuples, 0))::bigint
+                                ELSE NULL
+                            END
+                            FROM pg_catalog.pg_partition_tree(c.oid) pt
+                            JOIN pg_catalog.pg_class pc ON pc.oid = pt.relid
+                            WHERE pt.isleaf
+                        )
+                        WHEN c.relkind IN ('r', 'm') AND c.reltuples >= 0 THEN c.reltuples::bigint
                         ELSE NULL
                     END AS estimated_rows,
                     CASE
-                        WHEN c.relkind IN ('r', 'p', 'm') THEN pg_size_pretty(pg_total_relation_size(c.oid))
+                        WHEN c.relkind = 'p' THEN (
+                            SELECT pg_size_pretty(COALESCE(SUM(pg_total_relation_size(pt.relid)), 0)::bigint)
+                            FROM pg_catalog.pg_partition_tree(c.oid) pt
+                            WHERE pt.isleaf
+                        )
+                        WHEN c.relkind IN ('r', 'm') THEN pg_size_pretty(pg_total_relation_size(c.oid))
                         ELSE NULL
                     END AS total_size,
+                    CASE
+                        WHEN c.relkind = 'p' THEN (
+                            SELECT MAX(GREATEST(pst.last_analyze, pst.last_autoanalyze))
+                            FROM pg_catalog.pg_partition_tree(c.oid) pt
+                            JOIN pg_catalog.pg_stat_all_tables pst ON pst.relid = pt.relid
+                            WHERE pt.isleaf
+                        )
+                        WHEN c.relkind IN ('r', 'm') THEN GREATEST(st.last_analyze, st.last_autoanalyze)
+                        ELSE NULL
+                    END AS stats_last_analyzed,
                     obj_description(c.oid, 'pg_class') AS comment
                 FROM pg_catalog.pg_class c
                 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                LEFT JOIN pg_catalog.pg_stat_all_tables st ON st.relid = c.oid
                 WHERE n.nspname = %s AND c.relname = %s AND c.relkind IN ('r', 'p', 'v', 'm')
                 """,
                 (schema, table),
@@ -579,7 +636,7 @@ class PostgresAdapter(BaseDatabaseAdapter):
                     hint=f"Call `list_tables(schema='{schema}')` or `search_schema(query='{table}')` to find the exact name.",
                 )
 
-            table_oid, table_type, estimated_rows, total_size, table_comment = meta
+            table_oid, table_type, estimated_rows, total_size, stats_last_analyzed, table_comment = meta
 
             # 2. Columns
             await cur.execute(
@@ -732,6 +789,11 @@ class PostgresAdapter(BaseDatabaseAdapter):
             table_type=table_type,
             estimated_rows=int(estimated_rows) if estimated_rows is not None else None,
             total_size=total_size,
+            stats_last_analyzed=(
+                stats_last_analyzed.isoformat()
+                if hasattr(stats_last_analyzed, "isoformat")
+                else stats_last_analyzed
+            ),
             comment=table_comment,
             columns=columns,
             indexes=indexes,
@@ -1050,6 +1112,158 @@ class PostgresAdapter(BaseDatabaseAdapter):
             timezone=tz_str,
             extensions=extensions,
             schemas=schemas,
+        )
+
+    async def profile_table(
+        self,
+        *,
+        table: str,
+        schema: str = "public",
+        columns: list[str] | None = None,
+        top_n: int = 5,
+        sample_limit: int = 200,
+    ) -> TableProfile:
+        """Profile a PostgreSQL table cheaply via `pg_catalog.pg_stats` (zero full-table scan).
+
+        Falls back to bounded sampling when `pg_stats` has no rows (e.g. table never ANALYZEd).
+        """
+        detail = await self.describe_table(table=table, schema=schema)
+        all_col_names = [c.name for c in detail.columns]
+        target_names = (
+            _resolve_requested_columns(columns, all_col_names, f"{detail.schema_name}.{detail.table}")
+            if columns
+            else all_col_names
+        )
+        col_types = {c.name: c.data_type for c in detail.columns}
+
+        async with self._read_only_cursor() as cur:
+            await cur.execute(
+                """
+                SELECT
+                    attname,
+                    null_frac,
+                    n_distinct,
+                    most_common_vals::text::text[],
+                    most_common_freqs,
+                    histogram_bounds::text::text[]
+                FROM pg_catalog.pg_stats
+                WHERE schemaname = %s
+                  AND tablename = %s
+                  AND attname = ANY(%s)
+                """,
+                (detail.schema_name, detail.table, target_names),
+            )
+            stat_rows = await cur.fetchall()
+
+        if not stat_rows:
+            return await super().profile_table(
+                table=detail.table,
+                schema=detail.schema_name,
+                columns=target_names,
+                top_n=top_n,
+                sample_limit=sample_limit,
+            )
+
+        stats_by_col = {r[0]: r for r in stat_rows}
+        est_rows = detail.estimated_rows or 0
+        profiles: list[ColumnProfile] = []
+        safe_top_n = max(1, min(top_n, 20))
+
+        for col_name in target_names:
+            row = stats_by_col.get(col_name)
+            if row is None:
+                profiles.append(
+                    ColumnProfile(
+                        column=col_name,
+                        data_type=col_types.get(col_name, "unknown"),
+                        source="pg_stats",
+                    )
+                )
+                continue
+
+            _, null_frac_raw, n_distinct_raw, mcv_vals, mcv_freqs, hist_bounds = row
+            null_frac = round(float(null_frac_raw), 4) if null_frac_raw is not None else None
+            null_pct = round(null_frac * 100.0, 2) if null_frac is not None else None
+
+            distinct_est: int | None = None
+            if n_distinct_raw is not None:
+                nd = float(n_distinct_raw)
+                if nd >= 0:
+                    distinct_est = int(round(nd))
+                elif est_rows > 0:
+                    distinct_est = max(1, int(round(-nd * est_rows)))
+
+            top_items: list[dict[str, Any]] = []
+            if mcv_vals and mcv_freqs:
+                for val, freq in list(zip(mcv_vals, mcv_freqs))[:safe_top_n]:
+                    top_items.append({"value": val, "frequency": round(float(freq), 4)})
+
+            min_val = hist_bounds[0] if hist_bounds else None
+            max_val = hist_bounds[-1] if hist_bounds else None
+            profiles.append(
+                ColumnProfile(
+                    column=col_name,
+                    data_type=col_types.get(col_name, "unknown"),
+                    null_fraction=null_frac,
+                    null_percent=null_pct,
+                    distinct_count=distinct_est,
+                    min_value=min_val,
+                    max_value=max_val,
+                    top_values=top_items,
+                    source="pg_stats",
+                )
+            )
+
+        return TableProfile(
+            schema_name=detail.schema_name,
+            table=detail.table,
+            estimated_rows=detail.estimated_rows,
+            stats_last_analyzed=detail.stats_last_analyzed,
+            source="pg_stats",
+            profiled_columns=profiles,
+        )
+
+    async def check_freshness(
+        self,
+        *,
+        table: str,
+        schema: str = "public",
+        timestamp_column: str | None = None,
+    ) -> FreshnessResult:
+        """Return MAX(timestamp_column) and stats_last_analyzed using safe identifier quoting."""
+        detail = await self.describe_table(table=table, schema=schema)
+        candidates = detect_timestamp_columns(detail.columns)
+        chosen: str | None = None
+        if timestamp_column:
+            chosen = _resolve_requested_columns(
+                [timestamp_column],
+                [c.name for c in detail.columns],
+                f"{detail.schema_name}.{detail.table}",
+            )[0]
+        elif candidates:
+            chosen = candidates[0]
+
+        latest_str: str | None = None
+        if chosen is not None:
+            stmt = pg_sql.SQL("SELECT MAX({col}) FROM {schema}.{table}").format(
+                col=pg_sql.Identifier(chosen),
+                schema=pg_sql.Identifier(detail.schema_name),
+                table=pg_sql.Identifier(detail.table),
+            )
+            async with self._read_only_cursor() as cur:
+                await cur.execute(stmt)
+                row = await cur.fetchone()
+            if row and row[0] is not None:
+                latest_str = row[0].isoformat() if hasattr(row[0], "isoformat") else str(row[0])
+
+        return FreshnessResult(
+            schema_name=detail.schema_name,
+            table=detail.table,
+            timestamp_column=chosen,
+            latest_value=latest_str,
+            stats_last_analyzed=detail.stats_last_analyzed,
+            estimated_rows=detail.estimated_rows,
+            candidate_columns=candidates,
         )
 
     async def close(self) -> None:

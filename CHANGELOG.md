@@ -4,6 +4,32 @@ All notable changes to **KacaSQL** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.0] - 2026-12-19
+
+### Added
+- **Modular Toolsets (`defaults.toolsets`)** (`core/config.py`, `server.py`, `tools/analytics.py`):
+  - Enable `core` (backend developer tools, default for backward compatibility) and/or `analytics` (data analyst tools) cleanly in `connections.yaml` to keep the LLM tool surface lean.
+- **Core Data Analyst Tools (`toolsets: ["analytics"]`)** (`tools/analytics.py`, `core/schema_diff.py`, `adapters/*`):
+  - **`profile_table`**: Per-column null %, distinct count, min/max, and top-N frequent values. Uses fast `pg_catalog.pg_stats` on PostgreSQL (zero full-table scan), native `SUMMARIZE` on DuckDB, and bounded sampling fallback on MySQL/SQLite — with full column- and value-level PII masking applied to `min_value`, `max_value`, and `top_values`.
+  - **`check_freshness`**: Auto-detects primary timestamp columns (`updated_at`, `modified_at`, `created_at`, etc.) and returns `MAX(col)` alongside `stats_last_analyzed` across PostgreSQL, MySQL, SQLite, and DuckDB.
+  - **`compare_schemas(connection_a, connection_b)`**: Engine-agnostic schema drift comparison (missing tables, column additions/removals, type/nullability changes, index diffs, and `row_delta`) respecting `allowed_schemas` and `blocked_tables` independently on both connections.
+- **DuckDB Strict Read-Only Engine (`engine: duckdb`, optional extra `kacasql[duckdb]`)** (`adapters/duckdb.py`, `core/sql_guard.py`, `docker/init-duckdb.py`):
+  - Opens `.duckdb` files with `read_only=True` (or `:memory:` for local Parquet/CSV analytics), applies session hardening (`autoinstall_known_extensions=false`, `autoload_known_extensions=false`, `enable_external_access=false` when `allowed_paths` is empty, `lock_configuration=true`), and enforces query timeouts via `conn.interrupt()`.
+  - `sql_guard.py` adds `duckdb` dialect enforcement blocking `COPY`/`ATTACH`/`INSTALL`/`LOAD`/`EXPORT`/`PRAGMA`, unsafe functions (`duckdb_secrets`, `getenv`, `*_scan`), and sandboxing `read_parquet`/`read_csv`/`read_json`/`glob` and implicit `FROM 'file.parquet'` strictly within configured `allowed_paths` (blocking `..` traversal, remote URLs, and dynamic path expressions).
+- **Discovery, Health & Metadata Ergonomics** (`tools/discovery.py`, `tools/inspection.py`, `core/formatter.py`, `adapters/postgres.py`):
+  - **`check_connections`**: Concurrent health check across all (or selected) connections returning status, `latency_ms`, `server_version`, `database_name`, and sanitized errors in one round-trip.
+  - **Multi-Schema `list_tables(schema="*")`**: Scans all permitted non-system schemas concurrently in a single call.
+  - **Partitioned Table Stats & `stats_last_analyzed`**: `PostgresAdapter.list_tables` and `describe_table` aggregate `estimated_rows`, `total_size`, and `stats_last_analyzed` across all leaf partitions via `pg_partition_tree` + `pg_stat_all_tables`.
+  - **PII Masking Transparency in `describe_table`**: Columns matching configured PII patterns now include `masked: true` and `mask_reason`.
+  - **Connection Metadata**: Optional `owner` and `tags` fields on `ConnectionConfig`, exposed safely in `list_connections`.
+- **Optional Extras (`pyproject.toml`)**: Added `kacasql[duckdb]`, `kacasql[bigquery]`, and `kacasql[all]` so base `uvx kacasql` installs remain lightweight.
+- **Mock-First Unit Tests (`tests/unit/test_v2_*.py`)**: 44 new mock-simulated unit tests covering Config v2, tool ergonomics, analytics tools, and DuckDB sandboxing (279 total unit tests passing).
+
+### Changed (Breaking Changes — Migration Guide v1.x → v2.0.0)
+- **Sampling Tool Consolidated (`get_table_sample` → `sample_rows`)**: Removed the redundant `get_table_sample` MCP tool; use `sample_rows` instead (supports optional `columns` projection, `TABLESAMPLE` on large PostgreSQL tables, and full PII masking). `BaseDatabaseAdapter.get_table_sample` remains intact for custom adapter compatibility.
+- **Compact JSON Responses (`strip_nulls`)**: Tool response envelopes now omit keys whose value is `null` to save LLM context tokens. SQL `NULL` values inside query/sample `rows` are always preserved.
+- **Default Credential Table Denylist (`block_credential_tables: true`)**: Tables matching `*token*`, `*credential*`, `*signing_key*`, or `password_*` are now blocked by default across discovery, inspection, and SQL execution. To opt out on a local/dev connection, explicitly set `guardrails.block_credential_tables: false`.
+
 ## [1.3.2] - 2026-12-19
 
 ### Added

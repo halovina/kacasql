@@ -11,7 +11,7 @@ from kacasql.core.access_control import AccessPolicy
 from kacasql.core.annotations import get_column_annotations
 from kacasql.core.connection_manager import ConnectionManager
 from kacasql.core.errors import AccessControlError, format_error_for_llm
-from kacasql.core.formatter import build_truncation_meta, format_query_rows
+from kacasql.core.formatter import build_truncation_meta, format_query_rows, strip_nulls
 from kacasql.core.logging_utils import audit_log
 
 MAX_SAMPLE_ROWS = 20
@@ -105,7 +105,7 @@ def register_sampling_tools(mcp: MCPServer, manager: ConnectionManager) -> None:
                 response["value_pii_redactions"] = formatted.value_pii_redactions
             if meta is not None:
                 response["_meta"] = meta
-            return response
+            return strip_nulls(response)
         except AccessControlError as exc:
             audit_log(
                 tool="sample_rows",

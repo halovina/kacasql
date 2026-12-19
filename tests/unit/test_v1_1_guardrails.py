@@ -107,7 +107,13 @@ connections:
     assert dev.max_payload_bytes == 40960
     assert dev.scan_row_threshold == 50000
     assert dev.block_full_table_scan is False  # non-prod default
-    assert dev.blocked_tables == ["global_secret"]
+    assert dev.blocked_tables == [
+        "*token*",
+        "*credential*",
+        "*signing_key*",
+        "password_*",
+        "global_secret",
+    ]
     assert dev.pii_value_presets == ["credit_card"]
 
     prod = cfg.get_effective_connection("prod_pg")
@@ -116,7 +122,15 @@ connections:
     assert prod.hard_max_rows == 100
     assert prod.block_full_table_scan is True  # environment: prod safe default
     assert prod.allowed_schemas == ["public", "analytics"]
-    assert prod.blocked_tables == ["global_secret", "billing_tokens", "private.*"]
+    assert prod.blocked_tables == [
+        "*token*",
+        "*credential*",
+        "*signing_key*",
+        "password_*",
+        "global_secret",
+        "billing_tokens",
+        "private.*",
+    ]
     assert "npwp" in prod.masked_columns
     assert "mother_maiden_name" in prod.masked_columns
     assert prod.pii_value_presets == ["credit_card", "jwt", "id_nik"]

@@ -31,15 +31,15 @@ connections:
     tool_names = {t.name for t in tools}
     expected_tools = {
         "list_connections",
+        "check_connections",
         "list_schemas",
         "list_tables",
         "search_schema",
         "describe_table",
         "get_table_relationships",
-        "get_table_sample",
         "execute_read_query",
         "explain_query",
-        # v1.2 AI context engineering tools
+        # v1.2 AI context engineering tools (get_table_sample consolidated into sample_rows in v2.0)
         "get_schema_subgraph",
         "sample_rows",
     }

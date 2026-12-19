@@ -347,7 +347,7 @@ async def test_subgraph_depth_traversal_and_blocked_tables_hidden() -> None:
 
 
 async def test_subgraph_max_tables_cap_reports_omitted() -> None:
-    cfg = _config()
+    cfg = _config(guardrails={"block_credential_tables": False})
     adapter = _GraphAdapter(cfg.get_effective_connection("db"))
     res = await build_schema_subgraph(adapter, _policy(cfg), targets=[("public", "orders")], depth=2, max_tables=2)
     # BFS keeps the target, then the first neighbor in FK order (outbound users first).

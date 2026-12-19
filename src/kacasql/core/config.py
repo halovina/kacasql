@@ -102,9 +102,20 @@ DEFAULT_MASKED_COLUMNS: list[str] = [
     "nik",
 ]
 
+DEFAULT_CREDENTIAL_BLOCKED_TABLES: list[str] = [
+    "*token*",
+    "*credential*",
+    "*signing_key*",
+    "password_*",
+]
+
 SUPPORTED_PII_VALUE_PRESETS: frozenset[str] = frozenset(
     {"credit_card", "jwt", "id_nik", "id_npwp", "email"}
 )
+
+MAX_CONNECTION_TAGS = 20
+MAX_TAG_CHARS = 64
+_REMOTE_SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.\-]*://")
 
 # Heuristic to reject obvious nested-quantifier ReDoS patterns such as (a+)+ or (.*)*
 _REDOS_NESTED_QUANTIFIER_RE = re.compile(r"\([^)]*[+*][^)]*\)\s*[+*?{]")
@@ -195,8 +206,10 @@ class PIIValuePatternConfig(BaseModel):
 
 
 FullScanGuardMode = Literal["block", "warn", "off"]
-EngineType = Literal["postgres", "mysql", "sqlite"]
+EngineType = Literal["postgres", "mysql", "sqlite", "duckdb"]
 TLSMode = Literal["disable", "prefer", "require", "verify-ca", "verify-full"]
+ToolsetName = Literal["core", "analytics"]
+DEFAULT_TOOLSETS: list[ToolsetName] = ["core"]
 
 
 class SSHTunnelConfig(BaseModel):
@@ -288,6 +301,7 @@ class GuardrailsConfig(BaseModel):
     scan_row_threshold: int | None = Field(default=None, ge=1, le=1_000_000_000)
     allowed_schemas: list[str] | None = None
     blocked_tables: list[str] = Field(default_factory=list)
+    block_credential_tables: bool | None = None
     custom_pii_columns: list[str] = Field(default_factory=list)
     pii_value_presets: list[str] = Field(default_factory=list)
     custom_pii_value_patterns: list[PIIValuePatternConfig] = Field(default_factory=list)
@@ -337,6 +351,7 @@ class DefaultsConfig(BaseModel):
     pool_min_size: int = Field(default=1, ge=0, le=20)
     pool_max_size: int = Field(default=4, ge=1, le=50)
     masked_columns: list[str] = Field(default_factory=lambda: list(DEFAULT_MASKED_COLUMNS))
+    toolsets: list[ToolsetName] = Field(default_factory=lambda: list(DEFAULT_TOOLSETS), min_length=1)
     guardrails: GuardrailsConfig = Field(default_factory=GuardrailsConfig)
     audit_log_path: str | None = None
     audit_redact_sql_literals: bool = True
@@ -363,6 +378,7 @@ class DefaultsConfig(BaseModel):
             raise ValueError("default_max_rows cannot be greater than hard_max_rows")
         if self.pool_min_size > self.pool_max_size:
             raise ValueError("pool_min_size cannot be greater than pool_max_size")
+        self.toolsets = list(dict.fromkeys(self.toolsets))
         return self
 
 
@@ -372,9 +388,12 @@ class ConnectionConfig(BaseModel):
     engine: EngineType = "postgres"
     dsn_env: str | None = Field(default=None, min_length=1)
     path: str | None = Field(default=None, min_length=1)
+    allowed_paths: list[str] = Field(default_factory=list)
     environment: Literal["local", "dev", "staging", "prod"] = "local"
     access_mode: Literal["read_only"] = "read_only"
     description: str = ""
+    owner: str | None = Field(default=None, max_length=128)
+    tags: list[str] = Field(default_factory=list)
     query_timeout_sec: int | None = Field(default=None, ge=1, le=300)
     default_max_rows: int | None = Field(default=None, ge=1, le=1000)
     hard_max_rows: int | None = Field(default=None, ge=1, le=5000)
@@ -398,19 +417,53 @@ class ConnectionConfig(BaseModel):
             if not self.path:
                 raise ValueError("path cannot be blank.")
 
-        if self.engine == "sqlite":
+        if self.owner is not None:
+            self.owner = self.owner.strip()
+            if not self.owner:
+                raise ValueError("owner cannot be blank when provided.")
+
+        if self.tags:
+            cleaned_tags: list[str] = []
+            for raw_tag in self.tags:
+                tag = raw_tag.strip()
+                if not tag:
+                    raise ValueError("tags cannot contain blank values.")
+                if len(tag) > MAX_TAG_CHARS:
+                    raise ValueError(f"Tag '{tag[:20]}...' exceeds {MAX_TAG_CHARS} characters.")
+                cleaned_tags.append(tag)
+            deduped_tags = list(dict.fromkeys(cleaned_tags))
+            if len(deduped_tags) > MAX_CONNECTION_TAGS:
+                raise ValueError(f"Too many tags (max {MAX_CONNECTION_TAGS} per connection).")
+            self.tags = deduped_tags
+
+        if self.engine in ("sqlite", "duckdb"):
             if bool(self.dsn_env) == bool(self.path):
                 raise ValueError(
-                    "SQLite connections must set exactly one of 'dsn_env' or 'path'."
+                    f"{self.engine.upper() if self.engine == 'sqlite' else 'DuckDB'} connections must set "
+                    "exactly one of 'dsn_env' or 'path'."
                 )
             if self.ssh_tunnel is not None:
                 raise ValueError(
-                    "ssh_tunnel is not supported for 'sqlite' connections (SQLite operates on local files)."
+                    f"ssh_tunnel is not supported for '{self.engine}' connections (embedded local engine)."
                 )
             if self.tls is not None:
                 raise ValueError(
-                    "tls is not supported for 'sqlite' connections (SQLite operates on local files)."
+                    f"tls is not supported for '{self.engine}' connections (embedded local engine)."
                 )
+            if self.engine == "sqlite" and self.allowed_paths:
+                raise ValueError("'allowed_paths' is only supported for 'duckdb' connections, not 'sqlite'.")
+            if self.engine == "duckdb" and self.allowed_paths:
+                cleaned_paths: list[str] = []
+                for raw_path in self.allowed_paths:
+                    p = raw_path.strip()
+                    if not p:
+                        raise ValueError("allowed_paths cannot contain blank entries.")
+                    if _REMOTE_SCHEME_RE.match(p):
+                        raise ValueError(
+                            f"allowed_paths entry '{p}' must be a local filesystem path, not a remote URL."
+                        )
+                    cleaned_paths.append(p)
+                self.allowed_paths = list(dict.fromkeys(cleaned_paths))
         else:
             if not self.dsn_env:
                 raise ValueError(
@@ -418,7 +471,11 @@ class ConnectionConfig(BaseModel):
                 )
             if self.path is not None:
                 raise ValueError(
-                    f"'path' is only supported for 'sqlite' connections, not '{self.engine}'; use 'dsn_env'."
+                    f"'path' is only supported for 'sqlite' and 'duckdb' connections, not '{self.engine}'; use 'dsn_env'."
+                )
+            if self.allowed_paths:
+                raise ValueError(
+                    f"'allowed_paths' is only supported for 'duckdb' connections, not '{self.engine}'."
                 )
         return self
 
@@ -430,9 +487,12 @@ class EffectiveConnectionConfig(BaseModel):
     engine: EngineType
     dsn_env: str | None = None
     path: str | None = None
+    allowed_paths: list[str] = Field(default_factory=list)
     environment: Literal["local", "dev", "staging", "prod"]
     access_mode: Literal["read_only"]
     description: str
+    owner: str | None = None
+    tags: list[str] = Field(default_factory=list)
     query_timeout_sec: int
     timeout_ms: int | None = None
     default_max_rows: int
@@ -444,6 +504,7 @@ class EffectiveConnectionConfig(BaseModel):
     scan_row_threshold: int = DEFAULT_SCAN_ROW_THRESHOLD
     allowed_schemas: list[str] | None = None
     blocked_tables: list[str] = Field(default_factory=list)
+    block_credential_tables: bool = True
     pool_min_size: int
     pool_max_size: int
     masked_columns: list[str]
@@ -479,11 +540,11 @@ class EffectiveConnectionConfig(BaseModel):
                     hint=f"Export {self.dsn_env} with a valid connection string before using '{self.connection_id}'.",
                 )
             return normalize_dsn_uri(dsn.strip(), connection_id=self.connection_id)
-        if self.engine == "sqlite" and self.path:
+        if self.engine in ("sqlite", "duckdb") and self.path:
             return self.path.strip()
         raise ConfigError(
             f"No DSN source configured for connection '{self.connection_id}'.",
-            hint="Configure 'dsn_env' (or 'path' for SQLite connections).",
+            hint="Configure 'dsn_env' (or 'path' for SQLite/DuckDB connections).",
         )
 
     def to_public_info(self) -> PublicConnectionInfo:
@@ -494,6 +555,8 @@ class EffectiveConnectionConfig(BaseModel):
             environment=self.environment,
             access_mode=self.access_mode,
             description=self.description,
+            owner=self.owner,
+            tags=list(self.tags),
         )
 
 
@@ -505,6 +568,8 @@ class PublicConnectionInfo(BaseModel):
     environment: str
     access_mode: str
     description: str
+    owner: str | None = None
+    tags: list[str] = Field(default_factory=list)
 
 
 class KacaSQLConfig(BaseModel):
@@ -512,6 +577,10 @@ class KacaSQLConfig(BaseModel):
 
     defaults: DefaultsConfig = Field(default_factory=DefaultsConfig)
     connections: dict[str, ConnectionConfig] = Field(min_length=1)
+
+    def get_enabled_toolsets(self) -> tuple[ToolsetName, ...]:
+        """Return the deduplicated enabled toolsets configured for this server."""
+        return tuple(self.defaults.toolsets)
 
     def get_audit_config(self) -> AuditConfig:
         """Resolve local JSONL audit settings (KACASQL_AUDIT_LOG env overrides YAML path)."""
@@ -612,7 +681,13 @@ class KacaSQLConfig(BaseModel):
         )
 
         allowed_schemas = cg.allowed_schemas if cg.allowed_schemas is not None else dg.allowed_schemas
-        blocked_tables = list(dict.fromkeys([*dg.blocked_tables, *cg.blocked_tables]))
+        block_credential_tables = (
+            cg.block_credential_tables
+            if cg.block_credential_tables is not None
+            else (dg.block_credential_tables if dg.block_credential_tables is not None else True)
+        )
+        default_denylist = DEFAULT_CREDENTIAL_BLOCKED_TABLES if block_credential_tables else []
+        blocked_tables = list(dict.fromkeys([*default_denylist, *dg.blocked_tables, *cg.blocked_tables]))
 
         pool_min = conn.pool_min_size if conn.pool_min_size is not None else d.pool_min_size
         pool_max = conn.pool_max_size if conn.pool_max_size is not None else d.pool_max_size
@@ -648,9 +723,12 @@ class KacaSQLConfig(BaseModel):
             engine=conn.engine,
             dsn_env=conn.dsn_env,
             path=conn.path,
+            allowed_paths=list(conn.allowed_paths),
             environment=conn.environment,
             access_mode=conn.access_mode,
             description=conn.description,
+            owner=conn.owner,
+            tags=list(conn.tags),
             timeout_ms=timeout_ms,
             query_timeout_sec=query_timeout_sec,
             default_max_rows=default_max_rows,
@@ -662,6 +740,7 @@ class KacaSQLConfig(BaseModel):
             scan_row_threshold=scan_row_threshold,
             allowed_schemas=list(allowed_schemas) if allowed_schemas is not None else None,
             blocked_tables=blocked_tables,
+            block_credential_tables=block_credential_tables,
             pool_min_size=pool_min,
             pool_max_size=pool_max,
             masked_columns=merged_masked,
@@ -708,5 +787,5 @@ def load_config(config_path: str | Path | None = None) -> KacaSQLConfig:
     except ValidationError as exc:
         raise ConfigError(
             f"Invalid configuration in '{resolved_path}': {exc}",
-            hint="Check engine ('postgres', 'mysql', or 'sqlite'), access_mode ('read_only'), and required fields.",
+            hint="Check engine ('postgres', 'mysql', 'sqlite', or 'duckdb'), access_mode ('read_only'), and required fields.",
         ) from exc

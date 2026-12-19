@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections import Counter
 from typing import Any
 
 from pydantic import BaseModel, Field
@@ -64,6 +65,7 @@ class TableInfo(BaseModel):
     table_type: str  # "table" | "view" | "materialized_view"
     estimated_rows: int | None = None
     total_size: str | None = None
+    stats_last_analyzed: str | None = None
     comment: str | None = None
 
 
@@ -122,6 +124,7 @@ class TableDetail(BaseModel):
     table_type: str
     estimated_rows: int | None = None
     total_size: str | None = None
+    stats_last_analyzed: str | None = None
     comment: str | None = None
     columns: list[ColumnInfo] = Field(default_factory=list)
     indexes: list[IndexInfo] = Field(default_factory=list)
@@ -165,6 +168,87 @@ class DatabaseOverview(BaseModel):
     timezone: str
     extensions: list[str] = Field(default_factory=list)
     schemas: list[SchemaInfo] = Field(default_factory=list)
+
+
+class ColumnProfile(BaseModel):
+    """Statistical profile for a single table column (v2.0)."""
+
+    column: str
+    data_type: str
+    null_fraction: float | None = None
+    null_percent: float | None = None
+    distinct_count: int | None = None
+    min_value: Any = None
+    max_value: Any = None
+    top_values: list[dict[str, Any]] = Field(default_factory=list)
+    source: str = "sample"  # "pg_stats" | "summarize" | "sample"
+    masked: bool = False
+
+
+class TableProfile(BaseModel):
+    """Statistical profile for a table (v2.0)."""
+
+    schema_name: str
+    table: str
+    estimated_rows: int | None = None
+    stats_last_analyzed: str | None = None
+    sample_size: int | None = None
+    source: str = "sample"  # "pg_stats" | "summarize" | "sample"
+    profiled_columns: list[ColumnProfile] = Field(default_factory=list)
+
+
+class FreshnessResult(BaseModel):
+    """Data freshness check result for a table (v2.0)."""
+
+    schema_name: str
+    table: str
+    timestamp_column: str | None = None
+    latest_value: str | None = None
+    stats_last_analyzed: str | None = None
+    estimated_rows: int | None = None
+    candidate_columns: list[str] = Field(default_factory=list)
+
+
+_TIMESTAMP_NAME_PRIORITY: tuple[str, ...] = (
+    "updated_at",
+    "modified_at",
+    "last_updated",
+    "last_modified",
+    "synced_at",
+    "ingested_at",
+    "loaded_at",
+    "created_at",
+    "event_time",
+    "occurred_at",
+    "timestamp",
+    "created_date",
+    "updated_date",
+)
+_TIMESTAMP_TYPE_HINTS: tuple[str, ...] = ("timestamp", "datetime", "date")
+
+
+def detect_timestamp_columns(columns: list[ColumnInfo]) -> list[str]:
+    """Return candidate timestamp/date column names ordered by freshness priority."""
+    by_lower = {c.name.lower(): c for c in columns}
+    ordered: list[str] = []
+    seen: set[str] = set()
+
+    for preferred in _TIMESTAMP_NAME_PRIORITY:
+        col = by_lower.get(preferred)
+        if col is not None and col.name not in seen:
+            ordered.append(col.name)
+            seen.add(col.name)
+
+    for col in columns:
+        if col.name in seen:
+            continue
+        dtype = col.data_type.lower()
+        name_l = col.name.lower()
+        if any(hint in dtype for hint in _TIMESTAMP_TYPE_HINTS) or name_l.endswith(("_at", "_timestamp", "_date")):
+            ordered.append(col.name)
+            seen.add(col.name)
+
+    return ordered
 
 
 class BaseDatabaseAdapter(ABC):
@@ -291,6 +375,133 @@ class BaseDatabaseAdapter(ABC):
     @abstractmethod
     async def get_overview(self) -> DatabaseOverview:
         """Return database version, active extensions, timezone, and schemas."""
+
+    async def profile_table(
+        self,
+        *,
+        table: str,
+        schema: str = "public",
+        columns: list[str] | None = None,
+        top_n: int = 5,
+        sample_limit: int = 200,
+    ) -> TableProfile:
+        """Compute per-column profiling metrics (null %, distinct count, min/max, top-N).
+
+        Adapters with native fast statistics (e.g. PostgreSQL `pg_stats`, DuckDB `SUMMARIZE`)
+        override this method. This default safely profiles a bounded sample of rows.
+        """
+        detail = await self.describe_table(table=table, schema=schema)
+        all_col_names = [c.name for c in detail.columns]
+        target_names = (
+            resolve_requested_columns(columns, all_col_names, f"{detail.schema_name}.{detail.table}")
+            if columns
+            else all_col_names
+        )
+        col_types = {c.name: c.data_type for c in detail.columns}
+
+        sample = await self.sample_rows(
+            table=detail.table,
+            schema=detail.schema_name,
+            columns=target_names,
+            limit=sample_limit,
+        )
+        total_rows = len(sample.rows)
+        col_index = {name: i for i, name in enumerate(sample.columns)}
+        profiles: list[ColumnProfile] = []
+
+        for col_name in target_names:
+            idx = col_index.get(col_name)
+            values = [row[idx] for row in sample.rows] if idx is not None else []
+            null_count = sum(1 for v in values if v is None)
+            non_null = [v for v in values if v is not None]
+            null_frac = round(null_count / total_rows, 4) if total_rows > 0 else None
+            null_pct = round(null_frac * 100.0, 2) if null_frac is not None else None
+
+            # Use stringified key fallback for unhashable types (dict/list/JSONB)
+            hashable_vals: list[Any] = []
+            for v in non_null:
+                try:
+                    hash(v)
+                    hashable_vals.append(v)
+                except TypeError:
+                    hashable_vals.append(str(v))
+
+            counts = Counter(hashable_vals)
+            distinct_count = len(counts) if total_rows > 0 else 0
+
+            min_val: Any = None
+            max_val: Any = None
+            if non_null:
+                try:
+                    min_val = min(non_null)
+                    max_val = max(non_null)
+                except TypeError:
+                    str_vals = [str(v) for v in non_null]
+                    min_val = min(str_vals)
+                    max_val = max(str_vals)
+
+            top_items = [
+                {"value": val, "count": cnt}
+                for val, cnt in counts.most_common(max(1, min(top_n, 20)))
+            ]
+            profiles.append(
+                ColumnProfile(
+                    column=col_name,
+                    data_type=col_types.get(col_name, "unknown"),
+                    null_fraction=null_frac,
+                    null_percent=null_pct,
+                    distinct_count=distinct_count,
+                    min_value=min_val,
+                    max_value=max_val,
+                    top_values=top_items,
+                    source="sample",
+                )
+            )
+
+        return TableProfile(
+            schema_name=detail.schema_name,
+            table=detail.table,
+            estimated_rows=detail.estimated_rows,
+            stats_last_analyzed=detail.stats_last_analyzed,
+            sample_size=total_rows,
+            source="sample",
+            profiled_columns=profiles,
+        )
+
+    async def check_freshness(
+        self,
+        *,
+        table: str,
+        schema: str = "public",
+        timestamp_column: str | None = None,
+    ) -> FreshnessResult:
+        """Check data freshness via MAX(timestamp_column) and catalog analyze timestamp.
+
+        Engine adapters override this to safely query `MAX(<quoted_column>)`. This default
+        returns detected candidate timestamp columns and `stats_last_analyzed` without issuing
+        engine-specific SQL.
+        """
+        detail = await self.describe_table(table=table, schema=schema)
+        candidates = detect_timestamp_columns(detail.columns)
+        chosen: str | None = None
+        if timestamp_column:
+            resolved = resolve_requested_columns(
+                [timestamp_column],
+                [c.name for c in detail.columns],
+                f"{detail.schema_name}.{detail.table}",
+            )
+            chosen = resolved[0]
+        elif candidates:
+            chosen = candidates[0]
+        return FreshnessResult(
+            schema_name=detail.schema_name,
+            table=detail.table,
+            timestamp_column=chosen,
+            latest_value=None,
+            stats_last_analyzed=detail.stats_last_analyzed,
+            estimated_rows=detail.estimated_rows,
+            candidate_columns=candidates,
+        )
 
     @abstractmethod
     async def close(self) -> None:

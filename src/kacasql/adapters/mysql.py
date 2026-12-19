@@ -22,6 +22,7 @@ from kacasql.adapters.base import (
     DatabaseOverview,
     ExplainResult,
     ForeignKeyInfo,
+    FreshnessResult,
     InboundForeignKeyInfo,
     IndexInfo,
     RawQueryResult,
@@ -31,6 +32,7 @@ from kacasql.adapters.base import (
     SchemaSearchMatch,
     TableDetail,
     TableInfo,
+    detect_timestamp_columns,
 )
 from kacasql.adapters.base import resolve_requested_columns as _resolve_requested_columns
 from kacasql.core.config import EffectiveConnectionConfig
@@ -976,6 +978,48 @@ class MySQLAdapter(BaseDatabaseAdapter):
             timezone=tz_str,
             extensions=engines,
             schemas=schemas,
+        )
+
+    async def check_freshness(
+        self,
+        *,
+        table: str,
+        schema: str = "public",
+        timestamp_column: str | None = None,
+    ) -> FreshnessResult:
+        """Return MAX(timestamp_column) using backtick-quoted catalog-validated identifiers."""
+        detail = await self.describe_table(table=table, schema=schema)
+        candidates = detect_timestamp_columns(detail.columns)
+        chosen: str | None = None
+        if timestamp_column:
+            chosen = _resolve_requested_columns(
+                [timestamp_column],
+                [c.name for c in detail.columns],
+                f"{detail.schema_name}.{detail.table}",
+            )[0]
+        elif candidates:
+            chosen = candidates[0]
+
+        latest_str: str | None = None
+        if chosen is not None:
+            stmt = (
+                f"SELECT MAX({_quote_ident(chosen)}) "
+                f"FROM {_quote_ident(detail.schema_name)}.{_quote_ident(detail.table)}"
+            )
+            async with self._read_only_cursor() as cur:
+                await cur.execute(stmt)
+                row = await cur.fetchone()
+            if row and row[0] is not None:
+                latest_str = row[0].isoformat() if hasattr(row[0], "isoformat") else str(row[0])
+
+        return FreshnessResult(
+            schema_name=detail.schema_name,
+            table=detail.table,
+            timestamp_column=chosen,
+            latest_value=latest_str,
+            stats_last_analyzed=detail.stats_last_analyzed,
+            estimated_rows=detail.estimated_rows,
+            candidate_columns=candidates,
         )
 
     async def close(self) -> None:

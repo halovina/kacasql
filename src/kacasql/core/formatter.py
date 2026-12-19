@@ -95,10 +95,18 @@ def redact_value_pii(
     return value, 0
 
 
+def match_masked_column_pattern(column_name: str, masked_patterns: Sequence[str]) -> str | None:
+    """Return the first matching glob pattern for `column_name` (case-insensitive), or None."""
+    lowered = column_name.lower()
+    for pattern in masked_patterns:
+        if fnmatch.fnmatchcase(lowered, pattern.lower()):
+            return pattern
+    return None
+
+
 def is_column_masked(column_name: str, masked_patterns: Sequence[str]) -> bool:
     """Case-insensitive glob match against configured masked column patterns."""
-    lowered = column_name.lower()
-    return any(fnmatch.fnmatchcase(lowered, pattern.lower()) for pattern in masked_patterns)
+    return match_masked_column_pattern(column_name, masked_patterns) is not None
 
 
 def serialize_value(value: Any) -> Any:
@@ -288,3 +296,28 @@ def build_truncation_meta(
         "payload_bytes": payload_bytes,
         "hint": hint,
     }
+
+
+def strip_nulls(
+    value: Any,
+    *,
+    preserve_keys: frozenset[str] = frozenset({"rows"}),
+) -> Any:
+    """Recursively omit `None` fields from response envelopes for token efficiency (v2.0).
+
+    Values under `preserve_keys` (such as SQL query `rows`) are kept verbatim so SQL NULL
+    cells inside query/sample results are never dropped.
+    """
+    if isinstance(value, dict):
+        out: dict[str, Any] = {}
+        for k, v in value.items():
+            if v is None:
+                continue
+            if k in preserve_keys:
+                out[k] = v
+            else:
+                out[k] = strip_nulls(v, preserve_keys=preserve_keys)
+        return out
+    if isinstance(value, list):
+        return [strip_nulls(item, preserve_keys=preserve_keys) for item in value]
+    return value

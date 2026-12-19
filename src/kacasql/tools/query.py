@@ -44,9 +44,17 @@ async def _relation_row_estimates(
 
     On lookup failure the guard falls back to plan-only estimates (the v1.1 behavior) and logs a warning.
     """
-    if adapter.config.engine != "postgres":
+    if adapter.config.engine == "postgres":
+        relations = pg_seq_scan_relations(plan)
+    elif adapter.config.engine == "sqlite":
+        try:
+            relations = sorted(
+                {table for _, table in extract_referenced_tables(sqlglot.parse_one(sql, read=dialect)) if table}
+            )
+        except Exception:
+            relations = []
+    else:
         return {}
-    relations = pg_seq_scan_relations(plan)
     if not relations:
         return {}
     try:

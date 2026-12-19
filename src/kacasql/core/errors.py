@@ -8,11 +8,11 @@ from typing import Any
 # Patterns that may contain credentials, hostnames, or connection strings.
 _SENSITIVE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (
-        re.compile(r"(postgres(?:ql)?|mysql(?:\+\w+)?)://[^\s'\"`]+", re.IGNORECASE),
+        re.compile(r"(postgres(?:ql)?|mysql(?:\+\w+)?|ssh)://[^\s'\"`]+", re.IGNORECASE),
         r"\1://***REDACTED***",
     ),
     (
-        re.compile(r"(password|passwd|pwd|secret|token)\s*=\s*[^\s;,'\"]+", re.IGNORECASE),
+        re.compile(r"(password|passwd|pwd|passphrase|secret|token)\s*=\s*[^\s;,'\"]+", re.IGNORECASE),
         r"\1=***REDACTED***",
     ),
     # libpq URI percent-encoding error echoes raw password/userinfo token
@@ -152,6 +152,12 @@ class DatabaseExecutionError(KacaSQLError):
     """Raised when the underlying database returns an error during execution."""
 
     error_type = "database_error"
+
+
+class TunnelError(KacaSQLError):
+    """Raised when establishing or maintaining an SSH bastion tunnel fails."""
+
+    error_type = "tunnel_error"
 
 
 def format_error_for_llm(exc: Exception) -> dict[str, Any]:

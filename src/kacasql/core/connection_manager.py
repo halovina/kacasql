@@ -31,9 +31,13 @@ def _default_adapter_factory(cfg: EffectiveConnectionConfig) -> BaseDatabaseAdap
         from kacasql.adapters.mysql import MySQLAdapter
 
         return MySQLAdapter(cfg)
+    if cfg.engine == "sqlite":
+        from kacasql.adapters.sqlite import SQLiteAdapter
+
+        return SQLiteAdapter(cfg)
     raise ConfigError(
         f"Unsupported database engine '{cfg.engine}' for connection '{cfg.connection_id}'.",
-        hint="Supported engines are 'postgres' and 'mysql'.",
+        hint="Supported engines are 'postgres', 'mysql', and 'sqlite'.",
     )
 
 

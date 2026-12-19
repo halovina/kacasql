@@ -3,10 +3,16 @@
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass
 from typing import Any
 
 from kacasql.core.errors import PlanGuardError
+
+_SQLITE_SCAN_RE = re.compile(
+    r"^\s*SCAN\s+(?:TABLE\s+)?(?:\"([^\"]+)\"|`([^`]+)`|([A-Za-z0-9_$]+))(?:\s+AS\s+\S+)?(.*)$",
+    re.IGNORECASE,
+)
 
 # PostgreSQL operators that must consume full child input before yielding rows,
 # invalidating any outer LIMIT short-circuit optimization.
@@ -238,8 +244,52 @@ def inspect_explain_plan(
             )
     elif engine == "mysql":
         _inspect_mysql_node(plan, threshold=scan_row_threshold, findings=findings)
+    elif engine == "sqlite" and isinstance(plan, list):
+        normalized_rows = {k.lower(): int(v) for k, v in (relation_rows or {}).items() if v and v > 0}
+        _inspect_sqlite_plan(
+            plan,
+            threshold=scan_row_threshold,
+            findings=findings,
+            relation_rows=normalized_rows,
+        )
 
     return findings
+
+
+def _inspect_sqlite_plan(
+    plan_rows: list[Any],
+    *,
+    threshold: int,
+    findings: list[OffendingScan],
+    relation_rows: dict[str, int],
+) -> None:
+    """Inspect SQLite EXPLAIN QUERY PLAN rows for full table scans exceeding `threshold`."""
+    for item in plan_rows:
+        if not isinstance(item, dict):
+            continue
+        detail = str(item.get("detail") or "")
+        match = _SQLITE_SCAN_RE.match(detail)
+        if not match:
+            continue
+        table = match.group(1) or match.group(2) or match.group(3) or "unknown"
+        rest = (match.group(4) or "").upper()
+        if (
+            "USING INDEX" in rest
+            or "USING COVERING INDEX" in rest
+            or "USING INTEGER PRIMARY KEY" in rest
+        ):
+            continue
+        estimated_rows = relation_rows.get(table.lower(), 0)
+        if estimated_rows >= threshold:
+            findings.append(
+                OffendingScan(
+                    table=table,
+                    schema="main",
+                    scan_type="SCAN",
+                    estimated_rows=estimated_rows,
+                    threshold=threshold,
+                )
+            )
 
 
 def enforce_explain_plan_guard(

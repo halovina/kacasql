@@ -43,6 +43,7 @@ from kacasql.core.errors import (
     sanitize_message,
 )
 from kacasql.core.logging_utils import configure_driver_logging
+from kacasql.tunnels import SSHTunnelManager, build_ssl_context
 
 logger = logging.getLogger("kacasql.adapters.mysql")
 
@@ -267,6 +268,7 @@ class MySQLAdapter(BaseDatabaseAdapter):
     def __init__(self, config: EffectiveConnectionConfig) -> None:
         super().__init__(config)
         self._pool: aiomysql.Pool | None = None
+        self._tunnel: SSHTunnelManager | None = None
         self._pool_lock = asyncio.Lock()
         self._default_db: str | None = None
 
@@ -284,8 +286,31 @@ class MySQLAdapter(BaseDatabaseAdapter):
 
             configure_driver_logging()
             dsn = self.config.resolve_dsn()
-            conn_kwargs = _parse_mysql_dsn(dsn, self.config.connection_id, self.config.dsn_env)
+            dsn_env = self.config.dsn_env or ""
+            conn_kwargs = _parse_mysql_dsn(dsn, self.config.connection_id, dsn_env)
             self._default_db = conn_kwargs.get("db")
+
+            if self.config.tls is not None:
+                ssl_ctx = build_ssl_context(
+                    self.config.tls,
+                    connection_id=self.config.connection_id,
+                )
+                if ssl_ctx is None:
+                    conn_kwargs.pop("ssl", None)
+                else:
+                    conn_kwargs["ssl"] = ssl_ctx
+
+            tunnel: SSHTunnelManager | None = None
+            if self.config.ssh_tunnel is not None:
+                tunnel = SSHTunnelManager(
+                    self.config.ssh_tunnel,
+                    connection_id=self.config.connection_id,
+                    remote_host=str(conn_kwargs["host"]),
+                    remote_port=int(conn_kwargs["port"]),
+                )
+                local_host, local_port = await tunnel.start()
+                conn_kwargs["host"] = local_host
+                conn_kwargs["port"] = local_port
 
             try:
                 pool = await asyncio.wait_for(
@@ -298,10 +323,12 @@ class MySQLAdapter(BaseDatabaseAdapter):
                     timeout=float(self.config.query_timeout_sec),
                 )
             except Exception as exc:
+                if tunnel is not None:
+                    await tunnel.close()
                 reason, hint = _classify_mysql_connection_error(
                     exc,
                     connection_id=self.config.connection_id,
-                    dsn_env=self.config.dsn_env,
+                    dsn_env=dsn_env,
                 )
                 logger.error(
                     "MySQL connection failed for '%s': %s",
@@ -313,6 +340,7 @@ class MySQLAdapter(BaseDatabaseAdapter):
                     hint=hint,
                 ) from exc
 
+            self._tunnel = tunnel
             self._pool = pool
             return pool
 
@@ -955,3 +983,6 @@ class MySQLAdapter(BaseDatabaseAdapter):
             self._pool.close()
             await self._pool.wait_closed()
             self._pool = None
+        if self._tunnel is not None:
+            await self._tunnel.close()
+            self._tunnel = None

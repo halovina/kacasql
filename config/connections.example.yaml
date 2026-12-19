@@ -44,11 +44,32 @@ connections:
     access_mode: read_only
     description: "Local MySQL 8 database for backend development"
 
+  local_sqlite:
+    engine: sqlite
+    # SQLite supports either `path` or `dsn_env` (never both). Opened strictly with mode=ro + PRAGMA query_only=ON.
+    path: ./data/app.sqlite
+    environment: local
+    access_mode: read_only
+    description: "Local SQLite database for prototyping and debugging"
+
   staging_pg:
     engine: postgres
     dsn_env: STAGING_PG_DSN
     environment: staging
     access_mode: read_only
+    # Optional built-in SSH bastion tunnel (v1.3): eliminates manual `ssh -L` terminals.
+    # Credentials (passphrase/password) must always be passed via *_env variables, never plaintext.
+    # ssh_tunnel:
+    #   host: bastion.company.com
+    #   port: 22
+    #   user: deploy
+    #   private_key_path: ~/.ssh/id_ed25519
+    #   passphrase_env: SSH_KEY_PASSPHRASE
+    #   strict_host_key_checking: true
+    # Optional declarative TLS settings (v1.3):
+    # tls:
+    #   mode: verify-full
+    #   ca_cert_path: ~/.certs/rds-ca.pem
     guardrails:
       timeout_ms: 10000
     description: "Staging database for integration debugging"

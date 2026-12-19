@@ -44,6 +44,12 @@ from kacasql.core.errors import (
     sanitize_message,
 )
 from kacasql.core.logging_utils import configure_driver_logging
+from kacasql.tunnels import (
+    SSHTunnelManager,
+    apply_postgres_tls_kwargs,
+    extract_dsn_target,
+    rewrite_dsn_host_port,
+)
 
 logger = logging.getLogger("kacasql.adapters.postgres")
 
@@ -230,6 +236,7 @@ class PostgresAdapter(BaseDatabaseAdapter):
     def __init__(self, config: EffectiveConnectionConfig) -> None:
         super().__init__(config)
         self._pool: AsyncConnectionPool[Any] | None = None
+        self._tunnel: SSHTunnelManager | None = None
         self._pool_lock = asyncio.Lock()
 
     @property
@@ -246,11 +253,49 @@ class PostgresAdapter(BaseDatabaseAdapter):
 
             configure_driver_logging()
             dsn = self.config.resolve_dsn()
+            dsn_env = self.config.dsn_env or ""
             _validate_postgres_dsn(
                 dsn,
                 connection_id=self.config.connection_id,
-                dsn_env=self.config.dsn_env,
+                dsn_env=dsn_env,
             )
+
+            connect_kwargs: dict[str, Any] = {"autocommit": False}
+            if self.config.tls is not None:
+                connect_kwargs.update(
+                    apply_postgres_tls_kwargs(
+                        self.config.tls,
+                        connection_id=self.config.connection_id,
+                    )
+                )
+
+            effective_dsn = dsn
+            tunnel: SSHTunnelManager | None = None
+            if self.config.ssh_tunnel is not None:
+                remote_host, remote_port = extract_dsn_target(
+                    dsn,
+                    engine="postgres",
+                    connection_id=self.config.connection_id,
+                )
+                tunnel = SSHTunnelManager(
+                    self.config.ssh_tunnel,
+                    connection_id=self.config.connection_id,
+                    remote_host=remote_host,
+                    remote_port=remote_port,
+                )
+                local_host, local_port = await tunnel.start()
+                if self.config.tls is not None and self.config.tls.mode == "verify-full":
+                    # libpq verifies certificate hostname against `host` while connecting to `hostaddr`.
+                    connect_kwargs["host"] = self.config.tls.server_hostname or tunnel.remote_host
+                    connect_kwargs["hostaddr"] = local_host
+                    connect_kwargs["port"] = local_port
+                else:
+                    effective_dsn = rewrite_dsn_host_port(
+                        dsn,
+                        engine="postgres",
+                        local_host=local_host,
+                        local_port=local_port,
+                    )
 
             last_connect_error: list[Exception] = []
 
@@ -264,22 +309,24 @@ class PostgresAdapter(BaseDatabaseAdapter):
                         raise
 
             pool = AsyncConnectionPool(
-                conninfo=dsn,
+                conninfo=effective_dsn,
                 connection_class=_TrackingAsyncConnection,
                 min_size=self.config.pool_min_size,
                 max_size=self.config.pool_max_size,
                 open=False,
-                kwargs={"autocommit": False},
+                kwargs=connect_kwargs,
             )
             try:
                 await pool.open(wait=True, timeout=float(self.config.query_timeout_sec))
             except Exception as exc:
                 await pool.close()
+                if tunnel is not None:
+                    await tunnel.close()
                 root_exc = last_connect_error[0] if last_connect_error else exc
                 reason, hint = _classify_pg_connection_error(
                     root_exc,
                     connection_id=self.config.connection_id,
-                    dsn_env=self.config.dsn_env,
+                    dsn_env=dsn_env,
                 )
                 logger.error(
                     "PostgreSQL connection failed for '%s': %s",
@@ -290,6 +337,7 @@ class PostgresAdapter(BaseDatabaseAdapter):
                     f"Failed to connect to PostgreSQL for '{self.config.connection_id}': {reason}",
                     hint=hint,
                 ) from exc
+            self._tunnel = tunnel
             self._pool = pool
             return pool
 
@@ -1008,3 +1056,6 @@ class PostgresAdapter(BaseDatabaseAdapter):
         if self._pool is not None:
             await self._pool.close()
             self._pool = None
+        if self._tunnel is not None:
+            await self._tunnel.close()
+            self._tunnel = None

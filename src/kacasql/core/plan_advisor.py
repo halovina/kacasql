@@ -656,6 +656,8 @@ def analyze_query_plan(
             _walk_pg(root, advice=advice, scans=scans, column_types=column_types)
     elif engine == "mysql" and isinstance(plan, (dict, list)):
         _walk_mysql(plan, advice=advice, scans=scans)
+    elif engine == "sqlite" and isinstance(plan, list):
+        _walk_sqlite(plan, advice=advice, scans=scans, details=details)
 
     parsed = _parse(sql, dialect)
     aliases_to_table = (
@@ -677,3 +679,63 @@ def analyze_query_plan(
         unique.setdefault((item.category, item.table, item.message), item)
     ordered = sorted(unique.values(), key=lambda a: SEVERITY_ORDER.get(a.severity, 9))
     return [a.to_dict() for a in ordered[:MAX_ADVICE_ITEMS]]
+
+
+_SQLITE_ADVISOR_SCAN_RE = re.compile(
+    r"^\s*SCAN\s+(?:TABLE\s+)?(?:\"([^\"]+)\"|`([^`]+)`|([A-Za-z0-9_$]+))(?:\s+AS\s+\S+)?(.*)$",
+    re.IGNORECASE,
+)
+
+
+def _walk_sqlite(
+    plan_rows: list[Any],
+    *,
+    advice: list[Advice],
+    scans: list[_ScanFinding],
+    details: dict[str, TableDetail],
+) -> None:
+    """Extract full-scan and temporary B-tree findings from SQLite EXPLAIN QUERY PLAN."""
+    for item in plan_rows:
+        if not isinstance(item, dict):
+            continue
+        detail = str(item.get("detail") or "")
+        upper = detail.upper()
+        match = _SQLITE_ADVISOR_SCAN_RE.match(detail)
+        if match:
+            table = match.group(1) or match.group(2) or match.group(3) or ""
+            rest = (match.group(4) or "").upper()
+            if (
+                table
+                and "USING INDEX" not in rest
+                and "USING COVERING INDEX" not in rest
+                and "USING INTEGER PRIMARY KEY" not in rest
+            ):
+                td = details.get(table.lower())
+                est_rows = td.estimated_rows if td and td.estimated_rows is not None else 0
+                scans.append(
+                    _ScanFinding(
+                        table=table,
+                        alias=None,
+                        scan_type="SCAN",
+                        estimated_rows=est_rows,
+                    )
+                )
+                advice.append(
+                    Advice(
+                        severity="warning" if est_rows >= 1000 else "info",
+                        category="full_scan",
+                        table=table,
+                        message=f"Full table scan (SCAN {table}) in SQLite query plan.",
+                        suggestion="Add an index on the WHERE/JOIN column(s) or narrow the query.",
+                    )
+                )
+        if "USE TEMP B-TREE" in upper:
+            advice.append(
+                Advice(
+                    severity="info",
+                    category="expensive_sort",
+                    table=None,
+                    message=f"SQLite requires a temporary B-tree ({detail}).",
+                    suggestion="Consider adding an index matching the ORDER BY / GROUP BY / DISTINCT columns.",
+                )
+            )

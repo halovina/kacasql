@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "kacasql"
-version = "1.2.1"
-description = "Strict read-only, multi-connection MCP server for PostgreSQL and MySQL built for backend developers."
+version = "1.3.2"
+description = "Strict read-only, multi-connection MCP server for PostgreSQL, MySQL, and SQLite built for backend developers."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -13,7 +13,7 @@ requires-python = ">=3.11"
 authors = [
     { name = "KacaSQL Contributors" },
 ]
-keywords = ["mcp", "postgresql", "mysql", "database", "sql", "read-only", "ai"]
+keywords = ["mcp", "postgresql", "mysql", "sqlite", "ssh-tunnel", "database", "sql", "read-only", "ai"]
 classifiers = [
     "Development Status :: 5 - Production/Stable",
     "Environment :: Console",
@@ -27,6 +27,8 @@ classifiers = [
 ]
 dependencies = [
     "aiomysql>=0.2.0",
+    "aiosqlite>=0.22.1",
+    "asyncssh>=2.24.2",
     "cryptography>=42.0.0",
     "mcp>=2.0.0",
     "psycopg[binary,pool]>=3.2.0",

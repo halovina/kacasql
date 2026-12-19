@@ -49,6 +49,9 @@ _FORBIDDEN_NODE_NAMES: tuple[str, ...] = (
     "Refresh",
     "LoadData",
     "Use",
+    "Attach",
+    "Detach",
+    "Reindex",
 )
 
 _FORBIDDEN_NODE_TYPES: tuple[type[exp.Expression], ...] = tuple(
@@ -114,6 +117,10 @@ FORBIDDEN_FUNCTIONS: frozenset[str] = frozenset(
         "benchmark",
         "sys_exec",
         "sys_eval",
+        # SQLite extension / unsafe functions
+        "load_extension",
+        "sqlite_load_extension",
+        "fts3_tokenizer",
     }
 )
 

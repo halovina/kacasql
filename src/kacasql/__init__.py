@@ -1,4 +1,4 @@
-"""KacaSQL — Strict read-only, multi-connection MCP server for PostgreSQL & MySQL."""
+"""KacaSQL — Strict read-only, multi-connection MCP server for PostgreSQL, MySQL & SQLite."""
 
 from __future__ import annotations
 

@@ -35,9 +35,14 @@ class AccessPolicy:
         *,
         default_schema: str | None = None,
     ) -> AccessPolicy:
-        resolved_default = default_schema if default_schema is not None else (
-            "public" if config.engine == "postgres" else ""
-        )
+        if default_schema is not None:
+            resolved_default = default_schema
+        elif config.engine == "postgres":
+            resolved_default = "public"
+        elif config.engine == "sqlite":
+            resolved_default = "main"
+        else:
+            resolved_default = ""
         allowed = (
             frozenset(s.lower() for s in config.allowed_schemas)
             if config.allowed_schemas is not None

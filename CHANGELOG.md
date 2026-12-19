@@ -4,6 +4,20 @@ All notable changes to **KacaSQL** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.2] - 2026-12-19
+
+### Added
+- **Built-in SSH Bastion & Declarative TLS Tunneling (`src/kacasql/tunnels/ssh.py`, `src/kacasql/tunnels/tls.py`)**:
+  - Native async SSH port forwarding powered by `asyncssh` (`ssh_tunnel:` block in `connections.yaml`), eliminating manual `ssh -L` terminals. Enforces `*_env`-only credential hygiene (`passphrase_env`, `password_env`; plaintext secrets rejected fail-fast), defaults to `strict_host_key_checking: true`, lazily opens tunnels per connection, and closes them cleanly on shutdown.
+  - Declarative `tls:` configuration (`disable | prefer | require | verify-ca | verify-full`, `ca_cert_path`, paired `client_cert_path`/`client_key_path`, and `server_hostname`) integrated into `PostgresAdapter` (using `hostaddr` so `verify-full` validates the real remote hostname over SSH tunnels) and `MySQLAdapter`.
+  - Added `TunnelError` and expanded error sanitization for `ssh://` URIs and `passphrase=` fragments.
+- **SQLite Strict Read-Only Engine (`engine: sqlite`, `src/kacasql/adapters/sqlite.py`)**:
+  - Powered by `aiosqlite`, strictly enforcing `file:<path>?mode=ro` URI mode + `PRAGMA query_only = ON` + `BEGIN ... ROLLBACK` transactions, plus deadline-based `set_progress_handler` query timeouts.
+  - Full `BaseDatabaseAdapter` support: schema/table/view discovery (mapping default `schema="public"` seamlessly to `"main"`), `describe_table` (columns, PKs, indexes, FKs, `sqlite_stat1` row estimates), outbound/inbound relationships, `sample_rows` with catalog-validated column projection, `EXPLAIN QUERY PLAN` integration with `plan_guard` and `plan_advisor`, and basename-only `get_overview` (never leaking full local filesystem paths).
+  - Supports either `path` or `dsn_env` (mutually exclusive) on `sqlite` connections.
+  - Extended `sql_guard.py` to block SQLite-specific unsafe statements/functions (`ATTACH`, `DETACH`, `REINDEX`, `load_extension`, `sqlite_load_extension`, `fts3_tokenizer`).
+- **Tests (`tests/unit/test_v1_3_ssh_tls_sqlite.py`)**: 13 unit and end-to-end tests covering SSH tunnel config/lifecycle, TLS contexts/kwargs, SQLite strict read-only enforcement, timeout progress handler, EXPLAIN/plan guard/advisor, and access control.
+
 ## [1.2.1] - 2026-12-13
 
 ### Added

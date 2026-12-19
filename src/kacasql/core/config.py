@@ -11,7 +11,7 @@ from typing import Literal
 from urllib.parse import quote, urlparse
 
 import yaml
-from pydantic import BaseModel, Field, ValidationError, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from kacasql.core.errors import ConfigError
 
@@ -195,6 +195,81 @@ class PIIValuePatternConfig(BaseModel):
 
 
 FullScanGuardMode = Literal["block", "warn", "off"]
+EngineType = Literal["postgres", "mysql", "sqlite"]
+TLSMode = Literal["disable", "prefer", "require", "verify-ca", "verify-full"]
+
+
+class SSHTunnelConfig(BaseModel):
+    """Built-in SSH bastion port-forwarding configuration (v1.3).
+
+    Credentials (key passphrases or SSH passwords) must only be supplied via
+    environment variable names (`passphrase_env`, `password_env`), never plaintext.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    host: str = Field(min_length=1, max_length=255)
+    port: int = Field(default=22, ge=1, le=65535)
+    user: str = Field(min_length=1, max_length=128)
+    private_key_path: str | None = None
+    passphrase_env: str | None = None
+    password_env: str | None = None
+    known_hosts_path: str | None = None
+    strict_host_key_checking: bool = True
+    remote_host: str | None = None
+    remote_port: int | None = Field(default=None, ge=1, le=65535)
+    connect_timeout_sec: int = Field(default=15, ge=1, le=120)
+    keepalive_interval_sec: int = Field(default=30, ge=0, le=300)
+
+    @model_validator(mode="after")
+    def validate_ssh_tunnel(self) -> SSHTunnelConfig:
+        self.host = self.host.strip()
+        self.user = self.user.strip()
+        if not self.host:
+            raise ValueError("ssh_tunnel.host cannot be empty.")
+        if not self.user:
+            raise ValueError("ssh_tunnel.user cannot be empty.")
+        for field_name in (
+            "private_key_path",
+            "passphrase_env",
+            "password_env",
+            "known_hosts_path",
+            "remote_host",
+        ):
+            val = getattr(self, field_name)
+            if val is not None:
+                cleaned = val.strip()
+                if not cleaned:
+                    raise ValueError(f"ssh_tunnel.{field_name} cannot be blank when provided.")
+                setattr(self, field_name, cleaned)
+        return self
+
+
+class TLSConfig(BaseModel):
+    """Declarative TLS / SSL settings for PostgreSQL & MySQL connections (v1.3)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    mode: TLSMode = "require"
+    ca_cert_path: str | None = None
+    client_cert_path: str | None = None
+    client_key_path: str | None = None
+    server_hostname: str | None = None
+
+    @model_validator(mode="after")
+    def validate_tls(self) -> TLSConfig:
+        for field_name in ("ca_cert_path", "client_cert_path", "client_key_path", "server_hostname"):
+            val = getattr(self, field_name)
+            if val is not None:
+                cleaned = val.strip()
+                if not cleaned:
+                    raise ValueError(f"tls.{field_name} cannot be blank when provided.")
+                setattr(self, field_name, cleaned)
+        if bool(self.client_cert_path) != bool(self.client_key_path):
+            raise ValueError(
+                "tls.client_cert_path and tls.client_key_path must both be set when configuring client certificates."
+            )
+        return self
 
 
 class GuardrailsConfig(BaseModel):
@@ -294,8 +369,9 @@ class DefaultsConfig(BaseModel):
 class ConnectionConfig(BaseModel):
     """Per-connection configuration entry from connections.yaml."""
 
-    engine: Literal["postgres", "mysql"] = "postgres"
-    dsn_env: str = Field(min_length=1)
+    engine: EngineType = "postgres"
+    dsn_env: str | None = Field(default=None, min_length=1)
+    path: str | None = Field(default=None, min_length=1)
     environment: Literal["local", "dev", "staging", "prod"] = "local"
     access_mode: Literal["read_only"] = "read_only"
     description: str = ""
@@ -308,14 +384,52 @@ class ConnectionConfig(BaseModel):
     masked_columns: list[str] = Field(default_factory=list)
     guardrails: GuardrailsConfig = Field(default_factory=GuardrailsConfig)
     annotations: AnnotationsConfig = Field(default_factory=AnnotationsConfig)
+    ssh_tunnel: SSHTunnelConfig | None = None
+    tls: TLSConfig | None = None
+
+    @model_validator(mode="after")
+    def validate_connection_source(self) -> ConnectionConfig:
+        if self.dsn_env is not None:
+            self.dsn_env = self.dsn_env.strip()
+            if not self.dsn_env:
+                raise ValueError("dsn_env cannot be blank.")
+        if self.path is not None:
+            self.path = self.path.strip()
+            if not self.path:
+                raise ValueError("path cannot be blank.")
+
+        if self.engine == "sqlite":
+            if bool(self.dsn_env) == bool(self.path):
+                raise ValueError(
+                    "SQLite connections must set exactly one of 'dsn_env' or 'path'."
+                )
+            if self.ssh_tunnel is not None:
+                raise ValueError(
+                    "ssh_tunnel is not supported for 'sqlite' connections (SQLite operates on local files)."
+                )
+            if self.tls is not None:
+                raise ValueError(
+                    "tls is not supported for 'sqlite' connections (SQLite operates on local files)."
+                )
+        else:
+            if not self.dsn_env:
+                raise ValueError(
+                    f"Connection with engine '{self.engine}' requires 'dsn_env' (environment variable name)."
+                )
+            if self.path is not None:
+                raise ValueError(
+                    f"'path' is only supported for 'sqlite' connections, not '{self.engine}'; use 'dsn_env'."
+                )
+        return self
 
 
 class EffectiveConnectionConfig(BaseModel):
-    """Resolved connection configuration with defaults and v1.1 guardrails merged."""
+    """Resolved connection configuration with defaults and v1.1+ guardrails merged."""
 
     connection_id: str
-    engine: Literal["postgres", "mysql"]
-    dsn_env: str
+    engine: EngineType
+    dsn_env: str | None = None
+    path: str | None = None
     environment: Literal["local", "dev", "staging", "prod"]
     access_mode: Literal["read_only"]
     description: str
@@ -336,6 +450,8 @@ class EffectiveConnectionConfig(BaseModel):
     pii_value_presets: list[str] = Field(default_factory=list)
     custom_pii_value_patterns: list[PIIValuePatternConfig] = Field(default_factory=list)
     annotations: AnnotationsConfig = Field(default_factory=AnnotationsConfig)
+    ssh_tunnel: SSHTunnelConfig | None = None
+    tls: TLSConfig | None = None
 
     @model_validator(mode="after")
     def populate_v1_1_defaults(self) -> EffectiveConnectionConfig:
@@ -350,18 +466,25 @@ class EffectiveConnectionConfig(BaseModel):
         return self
 
     def resolve_dsn(self) -> str:
-        """Read the database DSN lazily from the configured environment variable.
+        """Read the database DSN lazily from the configured environment variable or SQLite path.
 
         Automatically URL-encodes unencoded special characters in URI credentials
         (such as '%', '@', '#', ':', '/', '?') for both PostgreSQL and MySQL.
         """
-        dsn = os.environ.get(self.dsn_env)
-        if not dsn or not dsn.strip():
-            raise ConfigError(
-                f"Environment variable '{self.dsn_env}' is not set for connection '{self.connection_id}'.",
-                hint=f"Export {self.dsn_env} with a valid connection string before using '{self.connection_id}'.",
-            )
-        return normalize_dsn_uri(dsn.strip(), connection_id=self.connection_id)
+        if self.dsn_env:
+            dsn = os.environ.get(self.dsn_env)
+            if not dsn or not dsn.strip():
+                raise ConfigError(
+                    f"Environment variable '{self.dsn_env}' is not set for connection '{self.connection_id}'.",
+                    hint=f"Export {self.dsn_env} with a valid connection string before using '{self.connection_id}'.",
+                )
+            return normalize_dsn_uri(dsn.strip(), connection_id=self.connection_id)
+        if self.engine == "sqlite" and self.path:
+            return self.path.strip()
+        raise ConfigError(
+            f"No DSN source configured for connection '{self.connection_id}'.",
+            hint="Configure 'dsn_env' (or 'path' for SQLite connections).",
+        )
 
     def to_public_info(self) -> PublicConnectionInfo:
         """Return safe metadata about this connection without any credentials."""
@@ -524,6 +647,7 @@ class KacaSQLConfig(BaseModel):
             connection_id=connection_id,
             engine=conn.engine,
             dsn_env=conn.dsn_env,
+            path=conn.path,
             environment=conn.environment,
             access_mode=conn.access_mode,
             description=conn.description,
@@ -544,6 +668,8 @@ class KacaSQLConfig(BaseModel):
             pii_value_presets=merged_presets,
             custom_pii_value_patterns=merged_value_patterns,
             annotations=conn.annotations,
+            ssh_tunnel=conn.ssh_tunnel,
+            tls=conn.tls,
         )
 
 
@@ -582,5 +708,5 @@ def load_config(config_path: str | Path | None = None) -> KacaSQLConfig:
     except ValidationError as exc:
         raise ConfigError(
             f"Invalid configuration in '{resolved_path}': {exc}",
-            hint="Check engine ('postgres' or 'mysql'), access_mode ('read_only'), and required fields.",
+            hint="Check engine ('postgres', 'mysql', or 'sqlite'), access_mode ('read_only'), and required fields.",
         ) from exc

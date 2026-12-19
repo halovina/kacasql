@@ -1,14 +1,14 @@
 # KacaSQL
 
-> **See through your database with AI — without ever breaking it.** Strict read-only, multi-connection Model Context Protocol (MCP) server for **PostgreSQL** and **MySQL**, purpose-built for backend developers.
+> **See through your database with AI — without ever breaking it.** Strict read-only, multi-connection Model Context Protocol (MCP) server for **PostgreSQL**, **MySQL**, and **SQLite**, purpose-built for backend developers.
 
-![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg) ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg) ![Version: 1.2.1](https://img.shields.io/badge/version-1.2.1-brightgreen.svg) <img src="https://github.com/halovina/kacasql/actions/workflows/ci.yml/badge.svg" alt="CI" width="80" />
+![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg) ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg) ![Version: 1.3.2](https://img.shields.io/badge/version-1.3.2-brightgreen.svg) <img src="https://github.com/halovina/kacasql/actions/workflows/ci.yml/badge.svg" alt="CI" width="80" />
 
 *Kaca* means **glass** in Indonesian: your AI coding assistant can clearly inspect schemas, relationships, indexes, sample data, and query execution plans—while a strict read-only barrier and production guardrails keep your data untouchable.
 
 ---
 
-## Key Features (PostgreSQL & MySQL)
+## Key Features (PostgreSQL, MySQL & SQLite)
 
 - **Multi-Layer Strict Read-Only Enforcement**:
   1. **AST Validation (`sqlglot`)**: Dialect-aware (`postgres` & `mysql`) validation blocking multi-statement SQL, DML/DDL, write-CTEs (`WITH ... DELETE`), `SELECT INTO` / `INTO OUTFILE`, `LOAD DATA INFILE`, `FOR UPDATE`, and dangerous DB functions (`pg_read_file`, `set_config`, `dblink*`, `LOAD_FILE`, `GET_LOCK`, `BENCHMARK`, etc.).
@@ -18,7 +18,7 @@
 - **Granular Access Control (`v1.1`)**: Restrict visibility via `allowed_schemas` and `blocked_tables` (supports exact names, `schema.table`, and glob patterns like `audit_*`, `private.*`) enforced across **both** schema discovery/inspection tools and `sqlglot` SQL AST checks.
 - **Full PII Protection — Column + Value Level (`v1.1`)**: Glob-based column masking (`*password*`, `*token*`, `nik`, `custom_pii_columns`) **plus** ReDoS-safe value-level regex redaction (`pii_value_presets`: `credit_card`, `jwt`, `id_nik`, `id_npwp`, `email`, and `custom_pii_value_patterns`) to catch sensitive values inside free-text or `JSONB` columns.
 - **Privacy-First Local JSONL Audit Trail (`v1.1`)**: Optional local audit file (`audit_log_path` or `KACASQL_AUDIT_LOG`) with default **SQL literal redaction** (`audit_redact_sql_literals: true`), SHA-256 `sql_hash`, POSIX `0600` permissions, size-capped rotation (`audit_max_bytes`), and fail-safe writes.
-- **Multi-Engine & Zero Credential Leakage**: Connect to PostgreSQL and MySQL across `local`, `staging`, and `prod` read-replicas in a single server via declarative YAML + lazy async connection pooling (`psycopg` v3 & `aiomysql`). DSNs are loaded lazily from environment variables (`dsn_env`) and scrubbed from all logs and error responses.
+- **Multi-Engine, Built-in SSH Bastion & Zero Credential Leakage (`v1.3`)**: Connect to **PostgreSQL**, **MySQL**, and **SQLite** (`mode=ro` + `PRAGMA query_only = ON`) across `local`, `staging`, and `prod` read-replicas in a single server via declarative YAML, lazy async connection pooling (`psycopg` v3, `aiomysql`, `aiosqlite`), built-in `asyncssh` bastion port-forwarding (`ssh_tunnel:`), and declarative `tls:` settings. DSNs and SSH passphrases are loaded lazily from environment variables (`*_env`) and scrubbed from all logs and error responses.
 - **AI Context Engineering & Smart Schema Discovery (`v1.2`)**:
   - **`get_schema_subgraph`**: Traverses outbound + inbound foreign keys up to 2 hops from your target tables and returns compact, DDL-like summaries (types, PKs, FKs, indexes, enum values, comments) under the payload budget — ideal for 200+ table databases.
   - **`sample_rows`**: Fast masked sampling (`TABLESAMPLE SYSTEM (1)` on large PostgreSQL tables with `LIMIT` fallback; `LIMIT` on MySQL) with optional column projection; every cell passes through column- and value-level PII masking.
@@ -111,7 +111,7 @@ connections:
 
 1. Open (or create) your global Antigravity MCP config file:
    - **macOS / Linux**: `~/.gemini/config/mcp_config.json`
-2. Add the `kacasql` server under `"mcpServers"` pointing directly to the prebuilt `v1.2.1` wheel on GitHub Releases (faster — no git clone or build required):
+2. Add the `kacasql` server under `"mcpServers"` pointing directly to the prebuilt `v1.3.2` wheel on GitHub Releases (faster — no git clone or build required):
 
    ```json
    {
@@ -120,7 +120,7 @@ connections:
          "command": "/Users/<your-user>/.local/bin/uvx",
          "args": [
            "--from",
-           "https://github.com/halovina/kacasql/releases/download/v1.2.1/kacasql-1.2.1-py3-none-any.whl",
+           "https://github.com/halovina/kacasql/releases/download/v1.3.2/kacasql-1.3.2-py3-none-any.whl",
            "kacasql"
          ],
          "env": {
@@ -131,7 +131,7 @@ connections:
      }
    }
    ```
-   *(You can also install from source via `"git+https://github.com/halovina/kacasql.git@v1.2.1"`.)*
+   *(You can also install from source via `"git+https://github.com/halovina/kacasql.git@v1.3.2"`.)*
 3. Verify the connection in Antigravity IDE via **Additional Options (`...`) > MCP Servers** — you should see `kacasql` connected with all 11 tools available.
 
 #### Option B: Claude Desktop
@@ -141,7 +141,7 @@ connections:
    - **Windows**: `%APPDATA%\Claude\claude_desktop_config.json`
    - **Linux**: `~/.config/Claude/claude_desktop_config.json`
    *(In Claude Desktop, you can also open **Settings > Developer > Edit Config**.)*
-2. Add the `kacasql` server under `"mcpServers"` pointing directly to the prebuilt `v1.2.1` wheel on GitHub Releases (faster — no git clone or build required):
+2. Add the `kacasql` server under `"mcpServers"` pointing directly to the prebuilt `v1.3.2` wheel on GitHub Releases (faster — no git clone or build required):
 
    ```json
    {
@@ -150,7 +150,7 @@ connections:
          "command": "/Users/<your-user>/.local/bin/uvx",
          "args": [
            "--from",
-           "https://github.com/halovina/kacasql/releases/download/v1.2.1/kacasql-1.2.1-py3-none-any.whl",
+           "https://github.com/halovina/kacasql/releases/download/v1.3.2/kacasql-1.3.2-py3-none-any.whl",
            "kacasql"
          ],
          "env": {
@@ -161,7 +161,7 @@ connections:
      }
    }
    ```
-   *(You can also install from source via `"git+https://github.com/halovina/kacasql.git@v1.2.1"`.)*
+   *(You can also install from source via `"git+https://github.com/halovina/kacasql.git@v1.3.2"`.)*
 3. **Quit and reopen Claude Desktop** completely (Cmd+Q on macOS) so it loads the new MCP server.
 4. Click the tools icon in the chat input to verify `kacasql` tools are active.
 
